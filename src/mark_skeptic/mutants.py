@@ -1,8 +1,9 @@
 """Bounded single-edit mutants: validated, applied to changed production files only, run in copies.
 
 A candidate is run only if it edits a production file the patch changed, its 'old' text occurs
-exactly once, it overlaps a line the patch added or changed, it is not whitespace-only, and (for
-Python files) the mutated file still parses. Survivors and errors are rerun serially before they count.
+exactly once, its actual edits stay on patch-touched lines (insertions may border them), it is
+not whitespace-only, and (for Python files) the mutated file still parses. Survivors and errors
+are rerun serially before they count.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import os
 import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 from threading import Lock
 
@@ -41,6 +43,37 @@ def touched_lines(work: Path, base: str, path: str) -> frozenset[int]:
     return frozenset(lines)
 
 
+def edit_scope(text: str, spec: MutantSpec, allowed: frozenset[int]) -> str:
+    """Compare complete affected lines, ignoring unchanged snippet context.
+
+    Replacements/deletions must affect only allowed original lines. An insertion
+    of whole lines must be adjacent to an allowed line in the original text.
+    """
+    start = text.index(spec.old)
+    end = start + len(spec.old)
+    left = text.rfind("\n", 0, start) + 1
+    right = text.find("\n", end)
+    right = len(text) if right == -1 else right + 1
+    first = text.count("\n", 0, left) + 1
+    # Split on LF, as Git does. Retain line endings so newline edits are visible.
+    old = re.findall(r"[^\n]*\n|[^\n]+$", text[left:right])
+    new = re.findall(r"[^\n]*\n|[^\n]+$", text[left:start] + spec.new + text[end:right])
+    checks = []
+    for kind, a, b, _, _ in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if kind == "equal":
+            continue
+        if kind == "insert":
+            # The line before or after the insertion anchors it to the patch.
+            checks.append(bool({first + a - 1, first + a} & allowed))
+        else:
+            checks.append(set(range(first + a, first + b)) <= allowed)
+    if not any(checks):
+        return "mutant does not touch lines the patch changed"
+    if not all(checks):
+        return "mutant also edits lines outside the patch"
+    return ""
+
+
 def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched) -> str:
     """'' when the candidate may run, else why it is inadmissible."""
     p = PurePosixPath(spec.path)
@@ -56,10 +89,9 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched) 
     n = text.count(spec.old)
     if n != 1:
         return f"'old' text occurs {n} times in {spec.path}, need exactly 1"
-    start = text[: text.index(spec.old)].count("\n") + 1
-    span = set(range(start, start + spec.old.count("\n") + 1))
-    if not span & set(touched(spec.path)):
-        return "mutant does not touch lines the patch changed"
+    why = edit_scope(text, spec, frozenset(touched(spec.path)))
+    if why:
+        return why
     if spec.path.endswith(".py"):
         try:
             ast.parse(text.replace(spec.old, spec.new))

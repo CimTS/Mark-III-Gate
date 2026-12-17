@@ -117,6 +117,43 @@ def test_out_of_scope_edit_is_suspicious(make_repo, run_cli):
     assert rc == 0, out
 
 
+@pytest.mark.parametrize("evidence", ["execution", "llm"])
+def test_scope_veto_prevents_candidate_execution_and_llm_request(make_repo, run_cli, fake_llm, tmp_path, evidence):
+    marker = tmp_path / "executed"
+    test = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n" + GOOD_TEST
+    repo, base, head = make_repo({"calc.py": BASE_CALC},
+                                 {"calc.py": FIXED_CALC, "tests/test_calc.py": test, "extra.txt": "outside"})
+    fake_llm.mutants = [{"path": "calc.py", "old": "a + b", "new": "a - b"}]
+    rc, out, report = run_cli(repo, base, "--llm-url", fake_llm.url, "--llm-model", "fake",
+                              "--allowed-files", "calc.py", "tests/test_calc.py", head=head)
+    assert rc == 2, out
+    if evidence == "execution":
+        assert not marker.exists(), "candidate tests executed despite scope veto"
+    else:
+        assert fake_llm.requests == [], "out-of-scope diff was sent to LLM"
+    assert "Red-first: not run" in report and "Gate: skipped" in report
+    assert "LLM: skipped (scope violation)" in report
+
+
+@pytest.mark.parametrize("mutate_fix", [False, True])
+def test_mutant_context_cannot_earn_credit_for_unrelated_change(make_repo, run_cli, fake_llm, mutate_fix):
+    neighbor = "\n\ndef double(x):\n    return x * 2\n"
+    test = GOOD_TEST + "\n\ndef test_double():\n    from calc import double\n    assert double(3) == 6\n"
+    fixed = FIXED_CALC + neighbor
+    repo, base, head = make_repo({"calc.py": BASE_CALC + neighbor},
+                                 {"calc.py": fixed, "tests/test_calc.py": test})
+    replacement = fixed.replace("a + b", "a - b") if mutate_fix else fixed.replace("x * 2", "x * 3")
+    fake_llm.mutants = [{"path": "calc.py", "old": fixed, "new": replacement}]
+    rc, out, report = run_cli(repo, base, "--llm-url", fake_llm.url, "--llm-model", "fake", head=head)
+    if mutate_fix:
+        assert rc == 0, out
+        assert "Mutants: 1/1 killed" in report
+    else:
+        assert rc == 1, out
+        assert "mutant does not touch lines the patch changed" in report
+        assert "Mutants: 0/0 killed" in report
+
+
 def test_surviving_mutant_is_weak(bugfix_repo, run_cli, fake_llm):
     repo, base, head = bugfix_repo
     fake_llm.mutants = [{"path": "calc.py", "old": "a + b", "new": "b + a"},
