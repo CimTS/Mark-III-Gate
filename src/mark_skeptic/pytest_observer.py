@@ -38,11 +38,12 @@ def main():
 
     def assertion(item, info):
         frames = list(info.traceback)
+        left_via = None
         if isinstance(info.value, pytest.fail.Exception):
             # pytest.raises reports "DID NOT RAISE" from its own frames. Only pytest's
             # internals may sit between the test body and that failure.
             while frames and Path(str(frames[-1].path)).resolve().is_relative_to(internals):
-                frames.pop()
+                left_via = frames.pop()
         if not frames:
             return False
         frame = frames[-1]
@@ -61,6 +62,13 @@ def main():
         if isinstance(info.value, pytest.fail.Exception) and str(info.value).startswith(
             "DID NOT RAISE "
         ):
+            # The frame that left the test must be pytest.raises' own __exit__. A forged
+            # pytest.fail("DID NOT RAISE ...") inside some other with-block leaves through
+            # pytest.fail instead, and is not a failed raises check.
+            if left_via is None or left_via.name != "__exit__":
+                return False
+            if Path(str(left_via.path)).resolve().name != "raises.py":
+                return False
             return any(
                 isinstance(n, ast.With) and n.lineno == at for n in ast.walk(node)
             )

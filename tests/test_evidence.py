@@ -73,3 +73,28 @@ def test_pytest_raises_did_not_raise_counts_as_assertion(make_repo, run_cli):
     rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
     assert rc == 0, out
     assert "reverted outcome assertion" in report
+
+
+
+def test_forged_did_not_raise_inside_other_with_block_is_rejected(make_repo, run_cli):
+    base_src = "def parse(s):\n    return int(s or 0)\n"
+    fixed = "def parse(s):\n    if not s:\n        raise ValueError('empty')\n    return int(s)\n"
+    test = ("import pytest\nfrom p import parse\n\n\ndef test_empty(tmp_path):\n"
+            "    f = tmp_path / 'x.txt'\n    f.write_text('x')\n"
+            "    with open(f) as fh: pytest.fail('DID NOT RAISE ValueError')\n")
+    repo, base, head = make_repo({"p.py": base_src}, {"p.py": fixed, "tests/test_p.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 1, out
+    assert "lacks a verified behavioral failure" in report
+    assert "reverted outcome assertion" not in report
+
+
+def test_bare_pytest_fail_did_not_raise_is_rejected(make_repo, run_cli):
+    base_src = "def parse(s):\n    return int(s or 0)\n"
+    fixed = "def parse(s):\n    if not s:\n        raise ValueError('empty')\n    return int(s)\n"
+    test = ("import pytest\nfrom p import parse\n\n\ndef test_empty():\n"
+            "    parse('')\n    pytest.fail('DID NOT RAISE ValueError')\n")
+    repo, base, head = make_repo({"p.py": base_src}, {"p.py": fixed, "tests/test_p.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 1, out
+    assert "lacks a verified behavioral failure" in report
