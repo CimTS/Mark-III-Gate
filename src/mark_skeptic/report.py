@@ -1,0 +1,88 @@
+"""Deterministic markdown verdict report plus a sha256 sidecar.
+
+The report holds no timestamps, local paths, hostnames or raw tool output, so the same
+evidence always renders the same bytes and the same digest.
+"""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from mark_skeptic import DISPLAY_NAME, __version__
+from mark_skeptic.models import Report
+from mark_skeptic.verdict import one_line
+
+NO_SHA = "unknown"
+
+
+def _snip(text: str, n: int = 60) -> str:
+    s = one_line(text)
+    return s if len(s) <= n else s[: n - 3] + "..."
+
+
+def render(report: Report) -> str:
+    ev = report.evidence
+    ident = ev.identity
+    lines = [f"# {DISPLAY_NAME} verdict", "",
+             f"Reviewer: {DISPLAY_NAME} (mark-skeptic {__version__})",
+             f"VERDICT: {report.label}",
+             f"Base: {ident.base or NO_SHA}",
+             f"Head: {ident.head or NO_SHA}",
+             f"Tree: {ident.tree or NO_SHA}", "", "## Findings"]
+    lines += [f"- {one_line(r)}" for r in report.reasons] or ["- all deterministic checks passed"]
+    if report.notes:
+        lines += ["", "## Notes"] + [f"- {one_line(n)}" for n in report.notes]
+    lines += ["", "## Evidence"]
+    if ident.changed:
+        lines.append(f"Changed files ({len(ident.changed)}): " + ", ".join(ident.changed))
+    sc = ev.scope
+    lines.append("Scope: not declared" if not sc.declared
+                 else f"Scope: enforced, {len(sc.stray)} file(s) outside")
+    red = ev.red
+    if red is None:
+        lines.append("Red-first: not run")
+    elif not red.applicable:
+        lines.append(f"Red-first: not applicable; restored run {'passed' if red.green else 'did not pass'}")
+    else:
+        lines.append(f"Red-first: reverted outcome {red.reverted_outcome or 'none'}; "
+                     f"restored run {'passed' if red.green else 'did not pass'} ({red.cases} case(s))")
+    gate = ev.gate
+    if gate is None or not gate.ran:
+        lines.append("Gate: skipped")
+    else:
+        lines.append(f"Gate: {'PASS' if gate.passed else 'FAIL'} ({one_line(gate.detail)})")
+    llm = ev.llm
+    if not llm.requested:
+        lines.append("LLM: not used")
+    else:
+        lines.append(f"LLM: {llm.api or 'auto'} model {one_line(llm.model)}"
+                     + (f" ({llm.error})" if llm.error else ""))
+    if ev.mutants:
+        counts = {s: sum(1 for m in ev.mutants if m.status == s)
+                  for s in ("killed", "survived", "error", "invalid", "trivial")}
+        ran = counts["killed"] + counts["survived"] + counts["error"]
+        lines.append(f"Mutants: {counts['killed']}/{ran} killed "
+                     f"({counts['survived']} survived, {counts['error']} error, "
+                     f"{counts['invalid']} invalid, {counts['trivial']} trivial)")
+        for m in ev.mutants:
+            extra = f" [{one_line(m.detail)}]" if m.detail else ""
+            lines.append(f"- {m.spec.id} {m.status} {one_line(m.spec.path)}: "
+                         f"{_snip(m.spec.old)!r} -> {_snip(m.spec.new)!r}{extra}")
+    return "\n".join(lines) + "\n"
+
+
+def report_name(report: Report) -> str:
+    head = report.evidence.identity.head
+    return f"mark-verdict-{head[:8] if head else NO_SHA}.md"
+
+
+def write_report(report: Report, out: Path) -> tuple[Path, str]:
+    """Write the report atomically (out is a file path); return (path, sha256 of the bytes)."""
+    data = render(report).encode()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(out)
+    digest = hashlib.sha256(data).hexdigest()
+    out.with_name(out.name + ".sha256").write_text(f"{digest}  {out.name}\n")
+    return out, digest
