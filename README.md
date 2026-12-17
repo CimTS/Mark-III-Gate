@@ -39,10 +39,10 @@ Preflight fails fast (exit 3) when the scratch filesystem is at least 80% full, 
 
 ```bash
 # run without installing (uv)
-uvx --from git+https://github.com/<owner>/mark-skeptic mark-skeptic --help
+uvx --from git+https://github.com/CimTS/Mark-III-Gate mark-skeptic --help
 
 # or install
-pip install git+https://github.com/<owner>/mark-skeptic   # or: pip install -e .
+pip install git+https://github.com/CimTS/Mark-III-Gate   # or: pip install -e .
 
 # verify your branch against main, deterministic CI mode (no LLM)
 mark-skeptic --base origin/main --head HEAD \
@@ -95,7 +95,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e . pytest git+https://github.com/<owner>/mark-skeptic
+      - run: pip install -e . pytest git+https://github.com/CimTS/Mark-III-Gate
       - run: |
           mark-skeptic --base "origin/${{ github.base_ref }}" --head HEAD \
             --allowed-globs 'src/*' 'tests/*' \
@@ -114,7 +114,7 @@ jobs:
 other `SKILL.md`-aware tools) to run Mark III before declaring work done:
 
 ```bash
-npx skills add <owner>/mark-skeptic
+npx skills add CimTS/Mark-III-Gate
 ```
 
 ## Development

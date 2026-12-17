@@ -94,7 +94,7 @@ Run in a throwaway `/tmp/mark-skeptic-e2e-*` directory (venv removed afterwards,
 
 ## Caveats
 
-- Not published anywhere; README uses `<owner>` placeholders for the git URL and `npx skills add`.
+- Target repo is CimTS/Mark-III-Gate; README git URLs and `npx skills add` now use CimTS/Mark-III-Gate instead of `<owner>` placeholders.
 - Targeted tests must be pytest. Tests run with `--python` (default `python3` on PATH), which must be 3.11+.
 - Equivalent mutants proposed by the LLM survive and make the verdict WEAK by design.
 - Scope globs use fnmatch, so `*` also matches `/`.
