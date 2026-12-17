@@ -38,7 +38,12 @@ def repo_files() -> list[Path]:
     return [ROOT / n for n in names if (ROOT / n).is_file()]
 
 
+# The public repository slug is allowed verbatim; any other mention of its owner is still caught.
+PUBLIC_REPO_SLUG = "CimTS/Mark-III-Gate"
+
+
 def scan(text: str) -> list[str]:
+    text = text.replace(PUBLIC_REPO_SLUG, "")
     low = text.lower()
     hits = [t for t in FORBIDDEN_SUBSTRINGS if t.lower() in low]
     hits += [w for w in FORBIDDEN_WORDS if re.search(rf"\b{re.escape(w)}\b", text)]
@@ -51,6 +56,10 @@ def test_scanner_catches_planted_tokens():
     for word in FORBIDDEN_WORDS:
         assert scan(f"by {word}."), word
     assert not scan("the laughing fafnir uses a launcher on " + _j("jo", "hnson") + " street")
+    assert not scan("git clone https://github.com/" + PUBLIC_REPO_SLUG + ".git")
+    for variant in (PUBLIC_REPO_SLUG.lower(), PUBLIC_REPO_SLUG.upper(), _j("cim", "ts"),
+                    PUBLIC_REPO_SLUG + "/" + _j("cim", "ts"), PUBLIC_REPO_SLUG + " " + _j("cim", "ts")):
+        assert scan("see " + variant), variant
 
 
 def test_no_internal_names_paths_or_usernames_anywhere():
