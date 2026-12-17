@@ -72,6 +72,24 @@ def test_mutant_validation(tmp_path):
     assert mutants.is_trivial(MutantSpec("m", "m.py", "a+b", "a + b"))
 
 
+@pytest.mark.parametrize("old,new,valid", [
+    ("first = 1\nsecond = 2\nthird = 3", "first = 0\nsecond = 2\nthird = 3", False),
+    ("first = 1\nsecond = 2\nthird = 3", "first = 1\nsecond = 2\nthird = 0", False),
+    ("first = 1\nsecond = 2\nthird = 3", "first = 1\nsecond = 0\nthird = 3", True),
+    ("second = 2", "second = 20", True),
+    ("second = 2\n", "", True),
+    ("second = 2", "second = 2\nsecond += 1", True),
+    ("third = 3", "third = 30", False),
+    ("second = 2\nthird = 3", "second = 20\nthird = 30", False),
+    ("second = 2\nthird = 3", "second = 2\nthird = 3\nthird += 1", False),
+])
+def test_mutant_actual_changed_lines(tmp_path, old, new, valid):
+    (tmp_path / "m.py").write_text("first = 1\nsecond = 2\nthird = 3\n")
+    spec = MutantSpec("m1", "m.py", old, new)
+    why = mutants.validate(spec, frozenset({"m.py"}), tmp_path, lambda _: frozenset({2}))
+    assert (why == "") is valid, why
+
+
 def _ev(**kw):
     base = {"identity": IdentityResult(True, "b" * 40, "h" * 40, "t" * 40, ("calc.py", "tests/test_calc.py")),
                 "scope": ScopeResult(True), "gate": GateResult(True, True, 0, 3, "gate passed (3 passed)"),

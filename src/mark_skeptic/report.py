@@ -52,7 +52,9 @@ def render(report: Report) -> str:
     else:
         lines.append(f"Gate: {'PASS' if gate.passed else 'FAIL'} ({one_line(gate.detail)})")
     llm = ev.llm
-    if not llm.requested:
+    if llm.requested and sc.stray and red is None and gate is None:
+        lines.append("LLM: skipped (scope violation)")
+    elif not llm.requested:
         lines.append("LLM: not used")
     else:
         lines.append(f"LLM: {llm.api or 'auto'} model {one_line(llm.model)}"

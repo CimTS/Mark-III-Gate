@@ -107,6 +107,8 @@ def pipeline(args, root: Path) -> Evidence:
     if not ident.ok:
         return Evidence(ident, llm=llm_status, allow_deterministic_only=allow)
     sc = scope.check(ident.changed, args.allowed_files, args.allowed_globs)
+    if sc.stray:
+        return Evidence(ident, sc, llm=llm_status, allow_deterministic_only=allow)
     test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python)
     if args.no_gate:
         gate_res = GateResult(False, detail="skipped")

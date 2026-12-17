@@ -17,7 +17,7 @@ writes a deterministic verdict.
    removed, checked out at `--base`. The candidate is either the `--base..--head` diff (and the
    applied tree must equal the head tree byte for byte) or a `--patch` file. Your repo is only read.
 2. **Strict scope.** With `--allowed-files` / `--allowed-globs`, any change outside the declared
-   scope is `SUSPICIOUS`.
+   scope is `SUSPICIOUS`. The gate stops before running candidate tests or sending the diff to an LLM.
 3. **AST-verified red-first.** Every changed production file is reverted to base and the targeted
    tests run under a pytest observer. They must fail with a verified `assert` in the test body
    (checked against the test module's AST) or an exception raised from a changed production file.
@@ -26,8 +26,9 @@ writes a deterministic verdict.
 4. **Full-suite gate.** `--gate-cmd` (default: `python3 -m pytest -q`) on the patched tree, with an
    optional `--baseline-count` floor so silently dropped tests cannot pass.
 5. **Bounded mutation testing (optional).** An LLM proposes up to 12 single-edit mutants. Each is
-   validated (changed production file only, exact unique match, on a line the patch touched,
-   still valid Python, not whitespace-only), applied in an isolated copy, and run against the
+   validated (changed production file only, exact unique match, actual edits on patch-touched
+   lines, whole-line insertions adjacent to them, still valid Python, not whitespace-only),
+   applied in an isolated copy, and run against the
    targeted tests. Any surviving mutant makes the verdict `WEAK`.
 6. **Deterministic report.** Markdown with no timestamps, paths or raw logs, plus a
    `.sha256` sidecar. Same evidence, same bytes.
