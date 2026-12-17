@@ -50,7 +50,7 @@ def test_scanner_catches_planted_tokens():
         assert scan(f"x {token.upper()} y"), token
     for word in FORBIDDEN_WORDS:
         assert scan(f"by {word}."), word
-    assert not scan("the laughing fafnir uses a launcher on johnson street")
+    assert not scan("the laughing fafnir uses a launcher on " + _j("jo", "hnson") + " street")
 
 
 def test_no_internal_names_paths_or_usernames_anywhere():
