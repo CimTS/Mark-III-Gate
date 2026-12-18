@@ -20,10 +20,29 @@ def passed_count(output: str) -> int | None:
 
 
 def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
-             baseline_count: int | None = None) -> GateResult:
+             baseline_count: int | None = None, runner: str = "pytest") -> GateResult:
     """Run gate_cmd in the scratch tree. Output stays out of the report so verdicts are reproducible."""
     tmp = work.parent / "gate-tmp"
     tmp.mkdir(exist_ok=True)
+    if runner == "java":
+        from mark_skeptic import java_observer
+        try:
+            res = java_observer.observe(work, gate_cmd, timeout, env={"TMPDIR": str(tmp)})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if res.timed_out:
+            return GateResult(True, False, 0, None, f"gate timed out after {timeout:.0f}s")
+        if not res.ok:
+            return GateResult(True, False, 0, None, f"gate failed (rc={res.rc}, outcome={res.outcome})")
+        count = len(res.cases)
+        if baseline_count is not None:
+            dropped = max(0, baseline_count - count)
+            if dropped:
+                return GateResult(True, False, dropped, count,
+                                  f"{count} passed, below the baseline of {baseline_count}")
+            return GateResult(True, True, 0, count, f"{count} passed (baseline {baseline_count})")
+        return GateResult(True, True, 0, count, f"gate passed ({count} passed)")
+
     shell = shutil.which("bash") or "sh"
     try:
         p = run([shell, "-c", gate_cmd], cwd=work, timeout=timeout,

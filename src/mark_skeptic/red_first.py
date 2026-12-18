@@ -33,6 +33,9 @@ def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float
     if runner == "node":
         from mark_skeptic import node_observer
         return node_observer.observe(work, test_cmd, timeout, env, changed=changed)
+    if runner == "java":
+        from mark_skeptic import java_observer
+        return java_observer.observe(work, test_cmd, timeout, env, changed=changed)
     if runner == "generic":
         from mark_skeptic import generic_observer
         return generic_observer.observe(work, test_cmd, timeout, env, changed=changed)

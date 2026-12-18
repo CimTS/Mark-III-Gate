@@ -2,9 +2,10 @@
 
 Mark III independently verifies a patch before you merge it or open a PR. It never trusts
 the author's claim that "tests pass". It checks the claim itself, in a scratch clone, and
-writes a deterministic verdict. It works on Python (`pytest`), Node.js (`node --test`) and,
-through any test command, other languages and test runners such as Rust (`cargo test`),
-Go (`go test`), C# (`dotnet test`) or shell tests.
+writes a deterministic verdict. It works natively on Python (`pytest`), Node.js
+(`node --test`), and Java/JUnit (Gradle / Maven JUnit XML), and through any test command on
+other languages and test runners such as Rust (`cargo test`), Go (`go test`), C#
+(`dotnet test`) or shell tests.
 
 | Verdict | Exit | Meaning |
 |---|---|---|
@@ -24,17 +25,20 @@ Go (`go test`), C# (`dotnet test`) or shell tests.
    tests run under the observer of the selected runner (see [Test runners](#test-runners)). They must
    fail behaviorally. For `pytest`, that means a verified `assert` in the test body
    (checked against the test module's AST) or an exception raised from a changed production file.
-   Setup, fixture, import, collection or deselection errors never count as red. With the fix restored,
-   the exact same collected cases must pass.
+   For `java`, that means a verified assertion `<failure>` in fresh JUnit XML produced by that
+   invocation. Setup, compile, fixture, import, collection or deselection errors never count as red.
+   With the fix restored, the exact same collected cases must pass.
 4. **Full-suite gate.** `--gate-cmd` on the patched tree, with an optional `--baseline-count`
    floor so silently dropped tests cannot pass. The default gate follows the runner:
-   `<python> -m pytest -q -p no:cacheprovider` for `pytest`, `node --test` for `node`, and the
-   `--test-cmd` itself for `generic`.
+   `<python> -m pytest -q -p no:cacheprovider` for `pytest`, `node --test` for `node`,
+   Gradle (`./gradlew test --rerun-tasks`) or Maven (`./mvnw test`) for `java`, and the
+   `--test-cmd` itself for `generic`. For `java`, the gate validates fresh JUnit XML and
+   derives `--baseline-count` directly from executed passing test cases.
 5. **Bounded mutation testing (optional).** An LLM proposes up to 12 single-edit mutants. Each is
    validated (changed production file only, exact unique match, actual edits on patch-touched
    lines, whole-line insertions adjacent to them, still syntactically valid where checkable,
    not whitespace-only), applied in an isolated copy, and run against the
-   targeted tests. Any surviving mutant makes the verdict `WEAK`.
+   targeted tests. Any surviving or non-compiling/errored mutant makes the verdict `WEAK`.
 6. **Deterministic report.** Markdown with no timestamps, paths or raw logs, plus a
    `.sha256` sidecar. Same evidence, same bytes.
 
@@ -67,14 +71,16 @@ from an environment where your project and pytest are importable.
 
 ## Test runners
 
-`--runner {auto,pytest,node,generic}` (default `auto`) chooses how the targeted tests are run
-and judged for red-first and mutants, and which default gate is used. The full-suite gate
-itself (`--gate-cmd`, or the default gate of the runner) is always judged by its exit status.
+`--runner {auto,pytest,node,java,generic}` (default `auto`) chooses how the targeted tests are run
+and judged for red-first and mutants, and which default gate is used. For `java`, the full-suite
+gate also uses the JUnit XML observer; for other runners, the gate is judged by its exit status
+(and pytest-style `N passed` summary when `--baseline-count` is set).
 
 | Runner | For | Targeted tests judged by |
 |---|---|---|
 | `pytest` | Python projects | pytest observer: verified assertions, per-case records |
 | `node` | JavaScript / ESM / CommonJS with `node --test` | strict TAP v13 parser |
+| `java` | Java / JVM projects (Gradle, Maven, JUnit XML) | strict fresh JUnit XML observer |
 | `generic` | any other language or test runner, via `--test-cmd` | exit status of `--test-cmd` |
 
 ### `auto` selection
@@ -86,12 +92,17 @@ With `--runner auto`, in this order:
    `conftest.py`).
 2. `node` if `--test-cmd` starts with `node` or `nodejs`, or if the patch changes
    `.test.mjs` / `.test.js` / `.test.cjs` files (including under `__tests__/`).
-3. `generic` if any other `--test-cmd` is given.
-4. Otherwise `pytest`.
+3. `java` if `--test-cmd` starts with `gradle`/`./gradlew`/`mvn`/`./mvnw`, or if the patch
+   changes Java test files (`src/test/java/...`, `src/it/java/...`, `*Test.java`, `*Tests.java`,
+   `*IT.java`, `Test*.java`).
+4. `generic` if any other `--test-cmd` is given.
+5. `java` if no `--test-cmd` was given and Gradle/Maven build files (`gradlew`, `build.gradle`,
+   `build.gradle.kts`, `mvnw`, `pom.xml`) are present.
+6. Otherwise `pytest`.
 
-Because changed Python tests win over a non-pytest `--test-cmd`, pass `--runner node` or
-`--runner generic` explicitly for mixed repositories. An explicit `--runner` is always used
-as given.
+Because changed Python or Node tests win over Java or a generic `--test-cmd`, pass
+`--runner java`, `--runner node`, or `--runner generic` explicitly in mixed-language
+repositories. An explicit `--runner` is always used as given.
 
 ### pytest
 
@@ -119,6 +130,34 @@ count as passes, and a run with only skips/todos gets no credit.
 - **Mutants:** against a passing unmodified control with the same test cases, an assertion
   failure or another completed test-code failure (for example a `TypeError` thrown by the
   mutated code) kills the mutant. Load, syntax, module and reference errors are errors, not kills.
+
+### Java / JUnit (Gradle & Maven)
+
+Without `--test-cmd`, Mark III selects `./gradlew` (or `gradle`) when Gradle build markers
+are present, or `./mvnw` (or `mvn`) when Maven markers are present, targeting changed Java
+test classes (`--tests` for Gradle, `-Dtest=...` for Maven). Pass `--test-cmd` and
+`--gate-cmd` explicitly for custom tasks, offline flags, or custom wrappers that emit JUnit XML
+into standard Gradle (`build/test-results/**`) or Maven (`target/surefire-reports`,
+`target/failsafe-reports`) report directories (or set `MARK_SKEPTIC_JUNIT_DIR` to a repo-relative
+directory).
+
+Before every invocation, Mark III cleans pre-existing JUnit XML reports in those directories and
+records a filesystem mtime floor. After the process exits, only fresh, well-formed, internally
+consistent JUnit XML files written during that invocation are accepted:
+
+- **Red-first:** the reverted run must exit non-zero and produce fresh JUnit XML with at least one
+  verified assertion `<failure>` (e.g. `AssertionFailedError`, `AssertionError`,
+  `ComparisonFailure`, `MultipleFailuresError`), zero `<error>` entries, and the exact same
+  positively identified `classname#name` test cases (including parameterized case names) as the
+  passing patched run. Compilation failures, dependency resolution errors, discovery failures,
+  lifecycle hook errors (`@BeforeAll`/`initializationError`), missing/stale/malformed XML,
+  zero-test runs, and all-skipped runs are classified as incomplete (never red).
+- **Mutants:** `src/test/java`, `src/it/java`, `*Test.java`, `*Tests.java`, `*IT.java`, and
+  `Test*.java` stay out of mutation targets and prompts. Against a passing unmodified control
+  with matching test identities, a verified assertion failure kills the mutant; a non-compiling
+  mutant or build/infra failure is an error, never a kill.
+- **Full-suite gate:** validates fresh JUnit XML and computes `--baseline-count` directly from
+  the validated passing test count.
 
 ### Generic (`--test-cmd`)
 
@@ -152,11 +191,23 @@ mark-skeptic --base main --head HEAD --runner node \
   --test-cmd 'node --test tests/sum.test.mjs' \
   --llm-url http://localhost:11434 --llm-model qwen2.5-coder:14b
 
+# Java / Gradle (explicit --runner java recommended in mixed-language repos)
+mark-skeptic --base origin/main --head HEAD --runner java \
+  --test-cmd './gradlew test --rerun-tasks --tests com.example.CalculatorTest' \
+  --gate-cmd './gradlew test --rerun-tasks' --baseline-count 42 \
+  --allowed-globs 'src/*' --no-llm --allow-deterministic-only
+
+# Java / Maven
+mark-skeptic --base origin/main --head HEAD --runner java \
+  --test-cmd './mvnw -q test -Dtest=com.example.CalculatorTest' \
+  --gate-cmd './mvnw -q test' --allowed-globs 'src/*' \
+  --no-llm --allow-deterministic-only
+
 # Rust
 mark-skeptic --base main --head HEAD --runner generic --test-cmd 'cargo test' \
   --allowed-globs 'src/*' 'tests/*' --no-llm --allow-deterministic-only
 
-# Go, C#, or a shell test script (auto picks generic for a non-pytest, non-node --test-cmd)
+# Go, C#, or a shell test script (auto picks generic for a non-pytest, non-node, non-java --test-cmd)
 mark-skeptic --base main --head HEAD --test-cmd 'go test ./...' --no-llm --allow-deterministic-only
 mark-skeptic --base main --head HEAD --test-cmd 'dotnet test' --no-llm --allow-deterministic-only
 mark-skeptic --base main --head HEAD --test-cmd 'sh tests/run.sh' --no-llm --allow-deterministic-only
@@ -165,14 +216,17 @@ mark-skeptic --base main --head HEAD --test-cmd 'sh tests/run.sh' --no-llm --all
 ## Multi-language mutation testing
 
 - With the `pytest` runner, mutants target changed production files as before.
-- With the `node` and `generic` runners, mutants may target any changed non-test file. Test
-  files are recognised across languages: `tests/`, `test/` and `__tests__/` directories,
+- With the `node`, `java` and `generic` runners, mutants may target any changed non-test file.
+  Test files are recognised across languages: `tests/`, `test/` and `__tests__/` directories,
+  `src/test/java/`, `src/it/java/`, `*Test.java`, `*Tests.java`, `*IT.java`, `Test*.java`,
   `test_*` names, `*_test.py`, `conftest.py`, `*.test.*`, `*.spec.*` and `*_test.go`.
-  Lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `go.sum`, ...)
-  and binary files (containing a NUL byte) are never mutated, and the file must be UTF-8 text.
+  Lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `go.sum`,
+  `gradle.lockfile`, ...) and binary files (containing a NUL byte) are never mutated, and the
+  file must be UTF-8 text.
 - Syntax checks: mutated `.py` files must still parse (`ast.parse`); mutated `.js`, `.mjs`
-  and `.cjs` files are rejected when `node --check` reports a syntax error. Other languages
-  have no syntax check; a mutant that does not build or load ends as an error, not a kill.
+  and `.cjs` files are rejected when `node --check` reports a syntax error. For Java and other
+  compiled languages, the build tool catches non-compiling mutants and Mark III classifies them as
+  errors, never kills.
 - In every language the same line-exact checks apply: the `old` text must occur exactly once,
   and a `SequenceMatcher` comparison of whole lines keeps every edit on lines the patch
   touched (whole-line insertions may border them).
@@ -207,14 +261,19 @@ Without an LLM, a run is `SUSPICIOUS` unless you opt in to deterministic-only re
 - **Generic red-first relies on the exit status only.** It cannot tell an assertion failure
   from a compile or setup failure, so any completed failure (exit `1`..`125` except `124`)
   on the reverted base counts as red, as long as the patched run passes.
-- **`--baseline-count` expects the `N passed` summary of pytest.** A Node or generic gate that
-  prints no such summary fails closed with "gate passed but printed no 'N passed' summary".
+- **`--baseline-count`** uses the pytest `N passed` summary for `pytest`/`node`/`generic`,
+  and validated JUnit XML counts for `java`. A Node or generic gate that prints no `N passed`
+  summary fails closed when `--baseline-count` is set.
+- **Java / JUnit scope.** `--runner java` verifies unit/integration tests that emit standard
+  JUnit XML (Gradle / Maven). It classifies non-assertion exceptions (`<error>` or non-assertion
+  `<failure>`) conservatively as incomplete. Minecraft GameTest and headless-server runtime
+  verification are not implemented yet and remain a separate follow-up.
 - **TypeScript** files can be mutated, but running `.ts` tests under `node --test` needs
   extra setup (a Node version with TypeScript support or a loader).
 - **Node case matching uses test names.** Passing TAP lines carry no file location, so tests
   with the same name in different files are told apart only by order of appearance.
-- **Lockfiles and binaries in the mutant prompt.** On `node` and `generic` runs they are not
-  classified as tests, so they can still appear in the production diff sent to the LLM,
+- **Lockfiles and binaries in the mutant prompt.** On `node`, `java` and `generic` runs they
+  are not classified as tests, so they can still appear in the production diff sent to the LLM,
   although mutants of them are rejected.
 - **OpenAI `seed`.** OpenAI-compatible payloads include `"seed": 0`. A strict third-party
   server that rejects unknown fields may fail the LLM request.
@@ -249,8 +308,9 @@ jobs:
           path: mark-report/
 ```
 
-For Node.js or other languages, add the matching `setup-node` (or other toolchain) step and
-pass `--runner` / `--test-cmd` / `--gate-cmd` as needed.
+For Node.js or Java/JVM projects, add `actions/setup-node` or `actions/setup-java` and pass
+`--runner` / `--test-cmd` / `--gate-cmd` as needed (for example,
+`--runner java --test-cmd './gradlew test --rerun-tasks'`).
 
 ## Agent skill
 
@@ -269,6 +329,8 @@ python3 -m pytest -q
 
 The suite builds throwaway git repos and a local fake LLM server; it needs no network.
 The Node.js tests run real `node --test` and are skipped when `node` is not installed.
+Real Gradle/Maven JUnit 5 integration tests run when `javac`, `gradle`/`mvn`, and local
+cached JUnit 5 jars are available, and skip otherwise.
 
 ## License
 

@@ -9,8 +9,10 @@ from mark_skeptic.models import ScopeResult
 
 TEST_DIRS = ("tests", "test")
 LANG_TEST_DIRS = ("tests", "test", "__tests__")
+JAVA_TEST_SUFFIXES = ("Test.java", "Tests.java", "IT.java")
 LOCKFILES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock",
-                       "uv.lock", "go.sum", "composer.lock", "gemfile.lock", "pipfile.lock"})
+                       "uv.lock", "go.sum", "composer.lock", "gemfile.lock", "pipfile.lock",
+                       "gradle.lockfile"})
 
 
 def is_test_path(path: str) -> bool:
@@ -20,11 +22,25 @@ def is_test_path(path: str) -> bool:
             or p.name.endswith("_test.py") or p.name == "conftest.py")
 
 
+def is_java_test_path(path: str) -> bool:
+    """Conventional Java test sources: src/test/java, src/it/java, *Test.java, *Tests.java, *IT.java, Test*.java."""
+    p = PurePosixPath(path)
+    if not p.name.endswith(".java"):
+        return False
+    parts = p.parts[:-1]
+    if any(part in TEST_DIRS for part in parts):
+        return True
+    if any(parts[i:i + 2] == ("src", "it") for i in range(len(parts) - 1)):
+        return True
+    return p.name.endswith(JAVA_TEST_SUFFIXES) or p.name.startswith("Test")
+
+
 def is_language_test_path(path: str) -> bool:
-    """Cross-language test file: tests/__tests__ dirs, test_* names, *.test.*, *.spec.*, *_test.go."""
+    """Cross-language test file: tests/__tests__ dirs, Java test sources, test_* names, *.test.*, *.spec.*, *_test.go."""
     p = PurePosixPath(path)
     name = p.name.lower()
-    return (is_test_path(path) or any(part in LANG_TEST_DIRS for part in p.parts[:-1])
+    return (is_test_path(path) or is_java_test_path(path)
+            or any(part in LANG_TEST_DIRS for part in p.parts[:-1])
             or ".test." in name or ".spec." in name or name.endswith("_test.go"))
 
 
