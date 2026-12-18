@@ -17,6 +17,9 @@ from mark_skeptic.proc import git
 from mark_skeptic.report import report_name, write_report
 from mark_skeptic.verdict import decide
 
+RUNNERS = ("auto", "pytest", "node", "generic")
+NODE_TEST_SUFFIXES = (".test.mjs", ".test.js", ".test.cjs")
+
 EPILOG = """exit codes: 0 REAL, 1 WEAK, 2 SUSPICIOUS, 3 preflight/infrastructure/usage error
 
 examples:
@@ -56,6 +59,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="interpreter for default test and gate commands (default: python3)")
     t.add_argument("--test-cmd", help="targeted pytest command for red-first and mutants "
                    "(default: '<python> -m pytest -q -p no:cacheprovider <test files changed by the patch>')")
+    t.add_argument("--runner", choices=RUNNERS, default="auto",
+                   help="test runner for red-first, mutants and the default gate (default: auto). "
+                   "auto: pytest when the patch changes Python tests or --test-cmd invokes pytest; "
+                   "node when it changes .test.mjs/.test.js/.test.cjs files or --test-cmd starts with node; "
+                   "generic when --test-cmd names any other command; otherwise pytest")
     t.add_argument("--test-timeout", type=float, default=red_first.TEST_TIMEOUT, metavar="S")
     t.add_argument("--gate-cmd", help="full-suite gate command run with bash in the scratch tree "
                    "(default: '<python> -m pytest -q -p no:cacheprovider')")
@@ -89,6 +97,51 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _is_pytest_cmd(test_cmd: str | None) -> bool:
+    from mark_skeptic.evidence import split_pytest_cmd
+    if not test_cmd:
+        return False
+    try:
+        return split_pytest_cmd(test_cmd) is not None
+    except ValueError:
+        return False
+
+
+def _starts_with_node(test_cmd: str | None) -> bool:
+    if not test_cmd:
+        return False
+    try:
+        args = shlex.split(test_cmd)
+    except ValueError:
+        return False
+    return bool(args) and Path(args[0]).name in ("node", "nodejs")
+
+
+def select_runner(requested: str, changed, test_cmd: str | None) -> str:
+    """Resolve --runner auto from the changed files and the explicit --test-cmd."""
+    if requested != "auto":
+        return requested
+    if _is_pytest_cmd(test_cmd):
+        return "pytest"
+    if any(scope.is_test_path(p) and p.endswith(".py") for p in changed):
+        return "pytest"
+    if _starts_with_node(test_cmd):
+        return "node"
+    if any(p.endswith(NODE_TEST_SUFFIXES) and scope.is_language_test_path(p) for p in changed):
+        return "node"
+    if test_cmd:
+        return "generic"
+    return "pytest"
+
+
+def default_node_cmd(work: Path, changed) -> str:
+    tests = [p for p in changed if p.endswith(NODE_TEST_SUFFIXES) and scope.is_language_test_path(p)
+             and (work / p).is_file()]
+    if not tests:
+        return ""
+    return " ".join(["node", "--test", "--test-reporter=tap", *map(shlex.quote, tests)])
+
+
 def default_test_cmd(work: Path, changed, python: str) -> str:
     tests = [p for p in changed if scope.is_test_path(p) and p.endswith(".py")
              and Path(p).name != "conftest.py" and (work / p).is_file()]
@@ -109,15 +162,32 @@ def pipeline(args, root: Path) -> Evidence:
     sc = scope.check(ident.changed, args.allowed_files, args.allowed_globs)
     if sc.stray:
         return Evidence(ident, sc, llm=llm_status, allow_deterministic_only=allow)
-    test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python)
+    runner = select_runner(args.runner, ident.changed, args.test_cmd)
+    if runner == "node":
+        test_cmd = args.test_cmd or default_node_cmd(work, ident.changed)
+    elif runner == "generic":
+        test_cmd = args.test_cmd or ""
+    else:
+        test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python)
     if args.no_gate:
         gate_res = GateResult(False, detail="skipped")
+    elif runner == "generic" and not args.gate_cmd and not test_cmd:
+        gate_res = GateResult(True, False, 0, None, "generic runner needs --test-cmd")
     else:
-        cmd = args.gate_cmd or f"{shlex.quote(args.python)} -m pytest -q -p no:cacheprovider"
+        if args.gate_cmd:
+            cmd = args.gate_cmd
+        elif runner == "node":
+            cmd = "node --test"
+        elif runner == "generic":
+            cmd = test_cmd
+        else:
+            cmd = f"{shlex.quote(args.python)} -m pytest -q -p no:cacheprovider"
         gate_res = gate.run_gate(work, cmd, timeout=args.gate_timeout, baseline_count=args.baseline_count)
         red_first.restore(work)
     if test_cmd:
-        red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout)
+        red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout, runner=runner)
+    elif runner == "generic":
+        red = RedFirstResult(False, False, False, "generic runner needs --test-cmd")
     else:
         red = RedFirstResult(False, False, False, "no test files in the patch and no --test-cmd")
     found = ()
@@ -137,7 +207,8 @@ def pipeline(args, root: Path) -> Evidence:
             specs = llm.propose_mutants(diff.out, args.llm_url, args.llm_model or "", api=args.llm_api,
                                         timeout=args.llm_timeout)
             found = mutants.run_mutants(specs, ident.changed, work, root / "mutants", test_cmd, ident.base,
-                                        max_mutants=args.max_mutants, timeout=args.test_timeout)
+                                        max_mutants=args.max_mutants, timeout=args.test_timeout,
+                                        runner=runner)
         except llm.LlmError as exc:
             llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code)
     return Evidence(ident, sc, gate_res, red, found, llm_status, allow)

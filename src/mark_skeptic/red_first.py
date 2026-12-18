@@ -6,14 +6,15 @@ from pathlib import Path
 from mark_skeptic.evidence import observe
 from mark_skeptic.models import RedFirstResult
 from mark_skeptic.proc import git
-from mark_skeptic.scope import is_test_path
+from mark_skeptic.scope import is_language_test_path, is_test_path
 
 TEST_TIMEOUT = 600
 
 
-def revert_fix(work: Path, base: str, changed) -> tuple[str, ...]:
+def revert_fix(work: Path, base: str, changed, *, multilang: bool = False) -> tuple[str, ...]:
     """Put every non-test changed file back to its base state; return those files."""
-    fix = tuple(p for p in changed if not is_test_path(p))
+    test = is_language_test_path if multilang else is_test_path
+    fix = tuple(p for p in changed if not test(p))
     for path in fix:
         if git(work, "cat-file", "-e", f"{base}:{path}").ok:
             git(work, "checkout", base, "--", path)
@@ -27,19 +28,28 @@ def restore(work: Path) -> None:
     git(work, "clean", "-fdq")
 
 
-def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float = TEST_TIMEOUT):
+def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float = TEST_TIMEOUT,
+              runner: str = "pytest"):
+    if runner == "node":
+        from mark_skeptic import node_observer
+        return node_observer.observe(work, test_cmd, timeout, env, changed=changed)
+    if runner == "generic":
+        from mark_skeptic import generic_observer
+        return generic_observer.observe(work, test_cmd, timeout, env, changed=changed)
     return observe(work, test_cmd, timeout, env, changed=changed)
 
 
-def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_TIMEOUT) -> RedFirstResult:
+def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_TIMEOUT, *,
+          runner: str = "pytest") -> RedFirstResult:
     """Both runs must finish the same cases. A setup, import or collection failure cannot establish red."""
     try:
-        fix = revert_fix(work, base, changed)
-        reverted = run_tests(work, test_cmd, changed=fix, timeout=timeout) if fix else None
+        fix = revert_fix(work, base, changed, multilang=runner != "pytest")
+        reverted = (run_tests(work, test_cmd, changed=fix, timeout=timeout, runner=runner)
+                    if fix else None)
     finally:
         restore(work)
     try:
-        restored = run_tests(work, test_cmd, timeout=timeout)
+        restored = run_tests(work, test_cmd, timeout=timeout, runner=runner)
     finally:
         restore(work)
     n = len(restored.cases)
