@@ -68,6 +68,7 @@ class LlmStatus:
     api: str = ""
     model: str = ""
     error: str = ""  # bounded code only, never exception text
+    skipped: str = ""  # why mutation testing was deliberately not run (not an LLM failure)
 
 
 @dataclass(frozen=True)

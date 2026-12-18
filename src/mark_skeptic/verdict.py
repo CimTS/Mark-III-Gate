@@ -63,7 +63,7 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
             weak.append(f"revert-the-fix did not go red: {one_line(red.detail)}")
         if not red.green:
             weak.append(one_line(red.detail) or "targeted tests do not pass on the patched tree")
-    if llm.requested and not llm.error:
+    if llm.requested and not llm.error and not llm.skipped:
         weak += [f"mutant {m.spec.id} {m.status} ({m.spec.path}): {one_line(m.detail or m.spec.new)[:80]}"
                  for m in ev.mutants if m.status in ("survived", "error")]
         if not any(m.status in RAN for m in ev.mutants):

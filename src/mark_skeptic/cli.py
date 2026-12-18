@@ -121,7 +121,13 @@ def pipeline(args, root: Path) -> Evidence:
     else:
         red = RedFirstResult(False, False, False, "no test files in the patch and no --test-cmd")
     found = ()
-    if want_llm:
+    gate_ok = args.no_gate or gate_res.passed
+    candidate_ok = gate_ok and red.applicable and red.green
+    if want_llm and not candidate_ok:
+        # The candidate already fails its gate or its patched tests: mutants would only run
+        # against a failing control. Skip the LLM call; the verdict stays driven by that failure.
+        llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", skipped="candidate checks failed")
+    elif want_llm:
         diff = git(work, "diff", "--no-renames", "--no-ext-diff", ident.base, "HEAD")
         try:
             if not diff.ok:

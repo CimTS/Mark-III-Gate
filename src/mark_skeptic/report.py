@@ -56,6 +56,8 @@ def render(report: Report) -> str:
         lines.append("LLM: skipped (scope violation)")
     elif not llm.requested:
         lines.append("LLM: not used")
+    elif llm.skipped:
+        lines.append(f"LLM: skipped ({one_line(llm.skipped)})")
     else:
         lines.append(f"LLM: {llm.api or 'auto'} model {one_line(llm.model)}"
                      + (f" ({llm.error})" if llm.error else ""))
