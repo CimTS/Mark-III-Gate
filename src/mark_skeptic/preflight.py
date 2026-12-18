@@ -26,7 +26,6 @@ _PYTEST_NAMES = frozenset({"pytest", "py.test"})
 _PYTHON = re.compile(r"^(?:python|pypy)\d*(?:\.\d+)*t?$")
 # Python options that take a separate argument.
 _PY_ARG_OPTS = frozenset({"-W", "-X", "-Q", "--check-hash-based-pycs"})
-_SHORT = re.compile(r"-[A-Za-z]+")
 
 # Module-level hooks so callers and tests can substitute a fake clock.
 SLEEP: Callable[[float], None] = time.sleep
@@ -51,6 +50,8 @@ def _is_pytest_script(token: str) -> bool:
 
 
 def _python_runs_tests(args: list[str]) -> bool:
+    # Walk interpreter options the way Python does: short options may be combined, and -m, -c,
+    # -W and -X take an argument that is either attached (-mpytest, -Wignore) or the next token.
     i = 0
     while i < len(args):
         a = args[i]
@@ -58,18 +59,28 @@ def _python_runs_tests(args: list[str]) -> bool:
             return False  # program on stdin: anything after is program text, not an invocation
         if a == "--":
             return i + 1 < len(args) and _is_pytest_script(args[i + 1])
-        if a.startswith("-m") and len(a) > 2:
-            return a[2:] == "pytest" or a[2:] in _RUNNERS  # -mpytest
-        if _SHORT.fullmatch(a) and a.endswith("m"):
-            mod = args[i + 1] if i + 1 < len(args) else ""
-            return mod == "pytest" or mod in _RUNNERS  # -m, or -um and similar
-        if _SHORT.fullmatch(a) and "c" in a:
-            return False  # -c / -Bc: the next argument is program text
-        if a in _PY_ARG_OPTS:
-            i += 2
+        if a.startswith("--"):
+            i += 2 if a in _PY_ARG_OPTS else 1
             continue
         if a.startswith("-"):
-            i += 1
+            step = 1
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch in "mcWX":
+                    attached = a[j + 1:]
+                    if attached:
+                        value = attached
+                    else:
+                        value = args[i + 1] if i + 1 < len(args) else ""
+                        step = 2
+                    if ch == "c":
+                        return False  # -c or combined -Ic: the value is program text
+                    if ch == "m":
+                        return value == "pytest" or value in _RUNNERS  # -m, -mpytest, -Impytest
+                    break  # -W / -X: value consumed, continue with the next token
+                j += 1
+            i += step
             continue
         return _is_pytest_script(a)
     return False

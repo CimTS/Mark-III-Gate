@@ -57,6 +57,46 @@ NEGATIVE = [
 ]
 
 
+# GitHub issue 2: attached and combined Python short options, judged by their argument boundaries.
+COMPACT_POSITIVE = [
+    ["python3", "-mpytest"],
+    ["python3", "-Impytest"],
+    ["python3", "-BImpytest"],
+    ["python3", "-uImpytest", "-q"],
+    ["python3", "-Im", "pytest"],
+    ["python3", "-Wignore", "-m", "pytest"],
+    ["python3", "-Wignore", "-mpytest"],
+    ["python3", "-Xutf8", "-Impytest"],
+    ["python3", "-X", "utf8", "-BImpytest"],
+    ["python3", "-Wignore", "pytest"],  # -W takes ignore; pytest is the script Python runs
+    ["python3", "-Imtox"],
+]
+
+COMPACT_NEGATIVE = [
+    ["python3", "-cpass", "pytest"],
+    ["python3", "-ucpass", "pytest"],
+    ["python3", "-Icpass", "pytest"],
+    ["python3", "-Bcpass", "pytest"],
+    ["python3", "-cpytest"],
+    ["python3", "-Wignore", "-c", "pytest"],
+    ["python3", "-Xutf8", "script.py", "pytest"],
+    ["python3", "-Xutf8", "-c", "import pytest"],
+    ["python3", "-Impytest.py"],
+    ["python3", "-Im", "unittest"],
+    ["python3", "-Imscript", "pytest"],
+]
+
+
+@pytest.mark.parametrize("argv", COMPACT_POSITIVE)
+def test_compact_python_options_running_pytest_are_recognised(argv):
+    assert preflight.is_test_invocation(argv) is True
+
+
+@pytest.mark.parametrize("argv", COMPACT_NEGATIVE)
+def test_compact_python_options_with_program_text_are_ignored(argv):
+    assert preflight.is_test_invocation(argv) is False
+
+
 @pytest.mark.parametrize("argv", POSITIVE)
 def test_real_test_invocations_are_recognised(argv):
     assert preflight.is_test_invocation(argv) is True
