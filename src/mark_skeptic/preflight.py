@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 MAX_TMP_USED = 0.80
@@ -18,12 +18,15 @@ DEFAULT_WAIT_S = 180.0
 DEFAULT_POLL_S = 5.0
 # Assembled so the repository hygiene scan stays clean; it is only a file name to recognise.
 GATE_SCRIPT = "gate" + "_suite.sh"
+# Default patterns, used only by the pgrep fallback when /proc is unreadable.
+COMPETING = (re.escape(GATE_SCRIPT), r"(^|/| -m ?| )pytest( |$)")
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
 _RUNNERS = frozenset({"tox", "nox"})
 _PYTEST_NAMES = frozenset({"pytest", "py.test"})
 _PYTHON = re.compile(r"^(?:python|pypy)\d*(?:\.\d+)*t?$")
 # Python options that take a separate argument.
-_PY_ARG_OPTS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_PY_ARG_OPTS = frozenset({"-W", "-X", "-Q", "--check-hash-based-pycs"})
+_SHORT = re.compile(r"-[A-Za-z]+")
 
 # Module-level hooks so callers and tests can substitute a fake clock.
 SLEEP: Callable[[float], None] = time.sleep
@@ -51,13 +54,17 @@ def _python_runs_tests(args: list[str]) -> bool:
     i = 0
     while i < len(args):
         a = args[i]
-        if a == "-c" or a == "-":
-            return False  # inline code or stdin: anything after is program text, not an invocation
-        if a == "-m":
-            mod = args[i + 1] if i + 1 < len(args) else ""
-            return mod == "pytest" or mod in _RUNNERS
+        if a == "-":
+            return False  # program on stdin: anything after is program text, not an invocation
         if a == "--":
             return i + 1 < len(args) and _is_pytest_script(args[i + 1])
+        if a.startswith("-m") and len(a) > 2:
+            return a[2:] == "pytest" or a[2:] in _RUNNERS  # -mpytest
+        if _SHORT.fullmatch(a) and a.endswith("m"):
+            mod = args[i + 1] if i + 1 < len(args) else ""
+            return mod == "pytest" or mod in _RUNNERS  # -m, or -um and similar
+        if _SHORT.fullmatch(a) and "c" in a:
+            return False  # -c / -Bc: the next argument is program text
         if a in _PY_ARG_OPTS:
             i += 2
             continue
@@ -90,7 +97,7 @@ def is_test_invocation(argv: list[str]) -> bool:
     if not argv:
         return False
     exe = _name(argv[0])
-    if exe in _PYTEST_NAMES or exe in _RUNNERS:
+    if exe in _PYTEST_NAMES or exe in _RUNNERS or exe == GATE_SCRIPT:
         return True
     if _PYTHON.match(exe):
         return _python_runs_tests(argv[1:])
@@ -104,51 +111,55 @@ def _ancestors(proc: Path, pid: int) -> set[int]:
     while pid > 0 and pid not in seen:
         seen.add(pid)
         try:
-            status = (proc / str(pid) / "status").read_text()
-        except OSError:
+            # /proc/<pid>/stat: "pid (comm) state ppid ..."; comm may contain spaces or ')'.
+            stat = (proc / str(pid) / "stat").read_text()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
             break
-        parent = 0
-        for line in status.splitlines():
-            if line.startswith("PPid:"):
-                parent = int(line.split()[1])
-                break
-        pid = parent
-    return seen
+    return seen | {os.getppid()}
 
 
-def competing_pids(proc_root: str | os.PathLike = "/proc") -> tuple[int, ...]:
+def _argv(d: Path) -> list[str]:
+    parts = (d / "cmdline").read_bytes().split(b"\0")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    return [t.decode("utf-8", "replace") for t in parts]
+
+
+def competing_pids(proc_root: str | os.PathLike = "/proc",
+                  patterns: Iterable[str] = COMPETING) -> tuple[int, ...]:
     """PIDs that are real test-runner invocations, excluding this process and all its ancestors.
 
     Each /proc/<pid>/cmdline is split into argv tokens, so an unrelated program (an editor,
     a search tool, an agent CLI) that merely mentions pytest in a prompt or text argument
-    is not counted.
+    is not counted. Explicit patterns keep their regex meaning over the joined command line.
     """
     proc = Path(proc_root)
+    patterns = tuple(patterns)
+    explicit = patterns != COMPETING
+    regs = [re.compile(x) for x in patterns] if explicit else []
     found: set[int] = set()
     if proc.is_dir():
-        mine = _ancestors(proc, os.getpid())
         for d in proc.iterdir():
-            if not d.name.isdigit() or int(d.name) in mine:
+            if not d.name.isdigit():
                 continue
             try:
-                raw = (d / "cmdline").read_bytes()
+                argv = _argv(d)
             except OSError:
                 continue
-            argv = [t.decode("utf-8", "replace") for t in raw.split(b"\0")]
-            if is_test_invocation(argv):
+            hit = any(r.search(" ".join(argv)) for r in regs) if explicit else is_test_invocation(argv)
+            if hit:
                 found.add(int(d.name))
-    else:
-        mine = {os.getpid(), os.getppid()}
+        return tuple(sorted(found - _ancestors(proc, os.getpid())))
+    # Without /proc, fall back to the broader pgrep match: it may over-block, never under-block.
+    mine = {os.getpid(), os.getppid()}
+    for pat in patterns:
         try:
-            r = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, check=False)
+            r = subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True, check=False)
         except OSError:
-            r = None
-        for line in (r.stdout.splitlines() if r else []):
-            parts = line.split(None, 1)
-            if (len(parts) == 2 and parts[0].isdigit() and int(parts[0]) not in mine
-                    and is_test_invocation(parts[1].split())):
-                found.add(int(parts[0]))
-    return tuple(sorted(found))
+            continue
+        found.update(int(x) for x in r.stdout.split() if x.isdigit())
+    return tuple(sorted(found - mine))
 
 
 def _busy(pids, waited: float) -> str:

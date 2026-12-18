@@ -22,6 +22,13 @@ POSITIVE = [
     ["tox", "-e", "py"],
     ["bash", GATE],
     ["bash", "-e", "tools/" + GATE],
+    ["dash", GATE],
+    ["zsh", "tools/" + GATE],
+    ["bash", "--", GATE],
+    [GATE, "--verify-pass"],
+    ["python3", "-mpytest", "-q"],
+    ["python3", "-um", "pytest"],
+    ["python", "--", "pytest"],
     ["/bin/sh", "./" + GATE, "--verify-pass"],
 ]
 
@@ -42,6 +49,9 @@ NEGATIVE = [
     ["pythonista", "-m", "pytest"],
     ["bash", "-c", "python3 -m pytest -q"],
     ["bash", "-lc", "bash " + GATE],
+    ["python3", "-Bc", "pytest"],
+    ["dash", "-c", GATE],
+    ["zsh", "-c", "pytest -q"],
     ["bash", "deploy.sh", GATE],
     ["make", "test"],
 ]
@@ -63,7 +73,8 @@ def fake_proc(root, table):
         d = root / str(pid)
         d.mkdir(parents=True)
         (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + (b"\0" if argv else b""))
-        (d / "status").write_text(f"Name:\tx\nPPid:\t{ppid}\n")
+        # "pid (comm) state ppid ..."; comm deliberately contains a ')' and a space.
+        (d / "stat").write_text(f"{pid} (x) y) S {ppid} {pid} 0 0 -1 0\n")
     (root / "cpuinfo").write_text("")
     return root
 
@@ -101,3 +112,29 @@ def test_competing_pids_ancestor_pytest_is_not_competing(tmp_path):
 
 def test_live_competing_pids_excludes_this_pytest_process():
     assert os.getpid() not in preflight.competing_pids()
+
+
+def test_explicit_patterns_keep_regex_meaning(tmp_path):
+    root = fake_proc(tmp_path / "proc", {
+        1: (0, ["init"]),
+        900: (1, ["myrunner", "--fast"]),
+        901: (1, ["grok", "myrunner"]),
+        902: (1, ["pytest", "-q"]),
+    })
+    assert preflight.competing_pids(root, [r"^myrunner( |$)"]) == (900,)
+    # Default detection ignores myrunner and still finds the real pytest run.
+    assert preflight.competing_pids(root) == (902,)
+
+
+def test_no_proc_falls_back_to_pgrep(monkeypatch, tmp_path):
+    calls = []
+
+    class R:
+        stdout = "4242\n" + str(os.getpid()) + "\n"
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return R()
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+    assert preflight.competing_pids(tmp_path / "missing") == (4242,)
+    assert calls and all(c[:2] == ["pgrep", "-f"] for c in calls)
