@@ -13,7 +13,6 @@ from pathlib import Path
 from mark_skeptic import DISPLAY_NAME, __version__, gate, llm, mutants, preflight, red_first, sandbox, scope
 from mark_skeptic.evidence import DEFAULT_PYTHON
 from mark_skeptic.models import EXIT_CODES, Evidence, GateResult, IdentityResult, LlmStatus, RedFirstResult, Report
-from mark_skeptic.proc import git
 from mark_skeptic.report import report_name, write_report
 from mark_skeptic.verdict import decide
 
@@ -198,13 +197,14 @@ def pipeline(args, root: Path) -> Evidence:
         # against a failing control. Skip the LLM call; the verdict stays driven by that failure.
         llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", skipped="candidate checks failed")
     elif want_llm:
-        diff = git(work, "diff", "--no-renames", "--no-ext-diff", ident.base, "HEAD")
+        # Only changed production files: test edits between retries must not change the proposal prompt.
+        diff = mutants.production_diff(work, ident.base, ident.changed, runner)
         try:
-            if not diff.ok:
+            if diff is None:
                 raise llm.LlmError("cannot diff the candidate", "llm_config")
             if not test_cmd:
                 raise llm.LlmError("no targeted tests to run mutants against", "llm_config")
-            specs = llm.propose_mutants(diff.out, args.llm_url, args.llm_model or "", api=args.llm_api,
+            specs = llm.propose_mutants(diff, args.llm_url, args.llm_model or "", api=args.llm_api,
                                         timeout=args.llm_timeout)
             found = mutants.run_mutants(specs, ident.changed, work, root / "mutants", test_cmd, ident.base,
                                         max_mutants=args.max_mutants, timeout=args.test_timeout,

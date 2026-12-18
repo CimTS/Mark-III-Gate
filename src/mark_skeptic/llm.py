@@ -91,17 +91,17 @@ def _content_json(content: str) -> dict:
 
 def chat(prompt: str, schema: dict, url: str, model: str, *, api: str = "auto",
          timeout: float = LLM_TIMEOUT, api_key: str | None = None, opener=None) -> dict:
-    """One deterministic (temperature 0) JSON completion."""
+    """One deterministic (temperature 0, seed 0) JSON completion."""
     if not model:
         raise LlmError("an LLM model name is required", "llm_config")
     kind = detect_api(url, api)
     target = endpoint(url, kind)
     messages = [{"role": "user", "content": prompt}]
     if kind == "ollama":
-        payload = {"model": model, "stream": False, "format": schema, "options": {"temperature": 0},
+        payload = {"model": model, "stream": False, "format": schema, "options": {"temperature": 0, "seed": 0},
                    "messages": messages}
     else:
-        payload = {"model": model, "stream": False, "temperature": 0, "messages": messages,
+        payload = {"model": model, "stream": False, "temperature": 0, "seed": 0, "messages": messages,
                    "response_format": {"type": "json_object"}}
     headers = {"Content-Type": "application/json"}
     key = api_key if api_key is not None else os.environ.get(API_KEY_ENV, "")

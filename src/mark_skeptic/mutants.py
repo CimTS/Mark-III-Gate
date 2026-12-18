@@ -31,6 +31,26 @@ NODE_CHECKED = (".js", ".mjs", ".cjs")
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
+def production_files(changed, runner: str = "pytest") -> tuple[str, ...]:
+    """Changed non-test files, sorted: the same classification run_mutants validates mutants against."""
+    test = is_language_test_path if runner != "pytest" else is_test_path
+    return tuple(sorted(p for p in changed if not test(p)))
+
+
+def production_diff(work: Path, base: str, changed, runner: str = "pytest") -> str | None:
+    """base..HEAD diff restricted to changed production files (literal, sorted pathspecs).
+
+    Test files never reach the mutant proposer, so adding or editing tests between retries
+    leaves the prompt bytes unchanged. '' when no production file changed; None if git fails.
+    """
+    paths = production_files(changed, runner)
+    if not paths:
+        return ""
+    d = git(work, "diff", "--no-renames", "--no-ext-diff", base, "HEAD", "--",
+            *(f":(literal){p}" for p in paths))
+    return d.out if d.ok else None
+
+
 def is_trivial(spec: MutantSpec) -> bool:
     """Whitespace-only edits cannot change behaviour."""
     return re.sub(r"\s+", "", spec.old) == re.sub(r"\s+", "", spec.new)
