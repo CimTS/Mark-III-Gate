@@ -105,3 +105,125 @@ def test_missing_model_is_config_error():
     with pytest.raises(llm.LlmError) as exc:
         llm.chat("p", {}, "http://127.0.0.1:1", "")
     assert exc.value.code == "llm_config"
+
+
+def test_transport_diagnostics_are_sanitized_and_no_secret_or_url_leaks():
+    import io
+    import urllib.error
+
+    secret_url = "https://user:super-secret@internal.example.test/api/chat?token=sk-leak"
+    calls = []
+
+    def opener_404(req, timeout):
+        calls.append(req.full_url)
+        raise urllib.error.HTTPError(
+            secret_url,
+            404,
+            "Not Found: model secret-model missing",
+            {"Authorization": "Bearer sk-leak"},
+            io.BytesIO(b"secret body with internal path /private/keys"),
+        )
+
+    with pytest.raises(llm.LlmError) as exc:
+        llm.chat("p", {}, "http://127.0.0.1:11434", "m", opener=opener_404, retry_backoff=0)
+    assert exc.value.code == "llm_transport"
+    assert exc.value.detail == "HTTP 404 Not Found"
+    assert len(calls) == 1  # permanent 404 is not retried
+    combined = f"{exc.value} {exc.value.detail}"
+    for leak in ("super-secret", "sk-leak", "internal.example.test", "/private/keys"):
+        assert leak not in combined
+
+    def opener_timeout(req, timeout):
+        raise urllib.error.URLError(TimeoutError("timed out talking to secret-host.local"))
+
+    with pytest.raises(llm.LlmError) as exc2:
+        llm.chat("p", {}, "http://127.0.0.1:11434", "m", opener=opener_timeout, retries=0)
+    assert exc2.value.code == "llm_transport"
+    assert exc2.value.detail == "TimeoutError"
+    assert "secret-host.local" not in f"{exc2.value} {exc2.value.detail}"
+
+
+def test_transient_transport_error_retries_once_and_succeeds():
+    import io
+    import urllib.error
+
+    class _Resp:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    body = json.dumps({"message": {"content": json.dumps({"mutants": [{"path": "a.py", "old": "1", "new": "2"}]})}}).encode()
+    calls = []
+    sleeps = []
+
+    def opener_timeout_then_ok(req, timeout):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError("timed out")
+        return _Resp(body)
+
+    specs = llm.propose_mutants(
+        "DIFF", "http://127.0.0.1:11434", "m",
+        opener=opener_timeout_then_ok, retry_backoff=0.25, _sleep=sleeps.append,
+    )
+    assert len(specs) == 1
+    assert len(calls) == 2
+    assert sleeps == [0.25]
+
+    calls.clear()
+    sleeps.clear()
+
+    def opener_503_then_ok(req, timeout):
+        calls.append(1)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError("http://127.0.0.1:11434/api/chat", 503, "Service Unavailable", {}, io.BytesIO(b""))
+        return _Resp(body)
+
+    specs2 = llm.propose_mutants(
+        "DIFF", "http://127.0.0.1:11434", "m",
+        opener=opener_503_then_ok, retry_backoff=0.1, _sleep=sleeps.append,
+    )
+    assert len(specs2) == 1
+    assert len(calls) == 2
+    assert sleeps == [0.1]
+
+
+def test_transient_transport_error_fails_closed_after_retry_exhausted():
+    calls = []
+    sleeps = []
+
+    def opener_always_reset(req, timeout):
+        calls.append(1)
+        raise ConnectionResetError("connection reset by peer")
+
+    with pytest.raises(llm.LlmError) as exc:
+        llm.chat(
+            "p", {}, "http://127.0.0.1:11434", "m",
+            opener=opener_always_reset, retry_backoff=0.1, _sleep=sleeps.append,
+        )
+    assert exc.value.code == "llm_transport"
+    assert exc.value.detail == "ConnectionResetError"
+    assert len(calls) == 2
+    assert sleeps == [0.1]
+
+
+def test_verdict_surfaces_sanitized_llm_transport_detail():
+    from mark_skeptic import verdict
+    from mark_skeptic.models import Evidence, IdentityResult, LlmStatus, ScopeResult
+
+    ev = Evidence(
+        identity=IdentityResult(True, "a" * 40, "b" * 40, "c" * 40, ("a.py",)),
+        scope=ScopeResult(True),
+        llm=LlmStatus(True, "ollama", "m", "llm_transport", detail="HTTP 404 Not Found"),
+    )
+    label, reasons, _ = verdict.decide(ev)
+    assert label == "SUSPICIOUS"
+    assert reasons == ("LLM mutation review unavailable (llm_transport: HTTP 404 Not Found)",)

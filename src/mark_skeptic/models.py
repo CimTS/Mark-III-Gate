@@ -67,8 +67,9 @@ class LlmStatus:
     requested: bool
     api: str = ""
     model: str = ""
-    error: str = ""  # bounded code only, never exception text
+    error: str = ""  # bounded code only, never raw exception text
     skipped: str = ""  # why mutation testing was deliberately not run (not an LLM failure)
+    detail: str = ""  # optional sanitized transport detail (e.g. HTTP 404 Not Found, TimeoutError)
 
 
 @dataclass(frozen=True)

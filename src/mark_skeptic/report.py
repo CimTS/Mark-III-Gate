@@ -59,8 +59,9 @@ def render(report: Report) -> str:
     elif llm.skipped:
         lines.append(f"LLM: skipped ({one_line(llm.skipped)})")
     else:
+        err = f"{llm.error}: {one_line(llm.detail)}" if (llm.error and llm.detail) else llm.error
         lines.append(f"LLM: {llm.api or 'auto'} model {one_line(llm.model)}"
-                     + (f" ({llm.error})" if llm.error else ""))
+                     + (f" ({err})" if err else ""))
     if ev.mutants:
         counts = {s: sum(1 for m in ev.mutants if m.status == s)
                   for s in ("killed", "survived", "error", "invalid", "trivial")}

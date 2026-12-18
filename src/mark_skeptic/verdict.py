@@ -38,10 +38,11 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
             suspicious.append("no mutation review: pass --llm-url and --llm-model, or "
                               "--no-llm --allow-deterministic-only for deterministic CI mode")
     elif llm.error:
+        suffix = f"{llm.error}: {one_line(llm.detail)}" if llm.detail else llm.error
         if allow:
-            notes.append(f"LLM mutation review unavailable ({llm.error}); deterministic-only accepted")
+            notes.append(f"LLM mutation review unavailable ({suffix}); deterministic-only accepted")
         else:
-            suspicious.append(f"LLM mutation review unavailable ({llm.error})")
+            suspicious.append(f"LLM mutation review unavailable ({suffix})")
     if suspicious:
         return "SUSPICIOUS", tuple(suspicious), tuple(notes)
 

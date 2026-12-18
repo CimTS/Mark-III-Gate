@@ -288,7 +288,7 @@ def pipeline(args, root: Path) -> Evidence:
                                         max_mutants=args.max_mutants, timeout=args.test_timeout,
                                         runner=runner)
         except llm.LlmError as exc:
-            llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code)
+            llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code, detail=exc.detail)
     return Evidence(ident, sc, gate_res, red, found, llm_status, allow)
 
 
