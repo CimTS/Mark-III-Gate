@@ -3,6 +3,8 @@
 observe() runs pytest through pytest_observer in a child process and accepts only a strict,
 bounded case record: every case must have passed setup and teardown, and every failing call
 must be a verified assertion or an exception raised from a named production file.
+A completed call-phase exception raised from test code is recorded as "callfail" (never as
+red-first evidence) so mutant runs can tell it apart from setup, collection or import trouble.
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ DEFAULT_PYTHON = "python3"
 
 @dataclass(frozen=True)
 class CaseRun(Proc):
-    outcome: str = "incomplete"  # pass | assertion | production | incomplete | unsupported
+    outcome: str = "incomplete"  # pass | assertion | production | callfail | incomplete | unsupported
     cases: frozenset[str] = frozenset()
 
     @property
@@ -66,11 +68,22 @@ def _classify(proc, raw, changed):
                 failures.add("assertion")
             elif outcome in production:
                 failures.add("production")
+            elif outcome == "callfail":
+                # Completed call-phase exception raised from test code. Recorded, never
+                # credited by red-first; mutant classification decides whether it kills.
+                failures.add("callfail")
             elif outcome != "pass":
                 return invalid
         if rc != int(bool(failures)):
             return invalid
-        kind = "production" if "production" in failures else "assertion" if failures else "pass"
+        if "production" in failures:
+            kind = "production"
+        elif "assertion" in failures:
+            kind = "assertion"
+        elif failures:
+            kind = "callfail"
+        else:
+            kind = "pass"
         return CaseRun(proc.rc, proc.out, kind, frozenset(rows))
     except (ValueError, TypeError, RecursionError):
         return invalid

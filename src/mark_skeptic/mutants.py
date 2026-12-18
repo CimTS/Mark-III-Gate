@@ -113,7 +113,11 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
                          changed=(spec.path,), timeout=timeout)
         if proc.ok:
             return MutantResult(spec, "survived")
-        if proc.outcome not in ("assertion", "production"):
+        # "callfail": rc == 1, no collection/deselection problems, every case passed setup and
+        # teardown, and every failing call was a non-import, non-syntax exception raised from
+        # test code. Anything else (setup/teardown/collection/import errors, timeouts, rc != 1)
+        # stays "incomplete" and is an error.
+        if proc.outcome not in ("assertion", "production", "callfail"):
             return MutantResult(spec, "error", f"no completed behavioral failure (rc={proc.rc})")
         baseline = original()
         if not baseline:

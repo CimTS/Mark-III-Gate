@@ -36,6 +36,14 @@ def main():
 
     internals = Path(_pytest.__file__).resolve().parent
 
+    def test_side(path, root, item):
+        if path == Path(str(item.path)).absolute():
+            return True
+        parts = path.relative_to(root).parts
+        name = parts[-1]
+        return (any(p in ("tests", "test", "testing") for p in parts[:-1]) or name.startswith("test_")
+                or name.endswith("_test.py") or name == "conftest.py")
+
     def assertion(item, info):
         frames = list(info.traceback)
         left_via = None
@@ -107,12 +115,21 @@ def main():
                     else:
                         # Keep the project frame identity private, even for a
                         # standard-library exception reached from production.
+                        origin = None
                         for frame in reversed(call.excinfo.traceback):
                             path = Path(str(frame.path)).absolute()
                             if path.is_relative_to(root) and path.is_file():
+                                origin = path
                                 rel = path.relative_to(root).as_posix()
                                 outcome = hashlib.sha256(rel.encode()).hexdigest()
                                 break
+                        # A non-assertion exception raised from test code (for example a
+                        # KeyError while inspecting a return value). Red-first never credits
+                        # it; mutant runs may, once setup and teardown are known to pass.
+                        if origin is not None and test_side(origin, root, item) and not isinstance(
+                            call.excinfo.value, (ImportError, SyntaxError)
+                        ):
+                            outcome = "callfail"
             rows[item.nodeid].append([call.when, outcome])
             return report
 
