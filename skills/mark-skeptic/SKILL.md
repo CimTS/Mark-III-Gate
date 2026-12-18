@@ -1,6 +1,6 @@
 ---
 name: mark-skeptic
-description: Run Mark III (mark-skeptic) to independently verify a code change before declaring it done, committing it as finished, or opening a PR. Use after fixing a bug or adding behavior covered by pytest tests, when asked to prove a fix is real, or before handing work back to a reviewer.
+description: Run Mark III (mark-skeptic) to independently verify a code change before declaring it done, committing it as finished, or opening a PR. Use after fixing a bug or adding behavior covered by tests (pytest, `node --test`, or any test command), when asked to prove a fix is real, or before handing work back to a reviewer.
 ---
 
 # Mark III: verify before you say "done"
@@ -11,7 +11,9 @@ suite green, and (optionally) kill LLM-proposed mutants.
 
 ## When to run it
 
-- You fixed a bug or added behavior and wrote or changed pytest tests for it.
+- You fixed a bug or added behavior and wrote or changed tests for it: pytest tests, Node.js
+  `node --test` files (`*.test.mjs`, `*.test.js`, `*.test.cjs`), or tests run by another command
+  (for example `cargo test`, `go test`, `dotnet test` or a shell script).
 - Before you report a task as complete, open a PR, or ask for review.
 - Not for docs-only or test-only changes: with no production file there is nothing to prove red-first.
 
@@ -21,7 +23,7 @@ suite green, and (optionally) kill LLM-proposed mutants.
    If you cannot commit, write a patch: `git diff <base> > /tmp/candidate.patch` (stage new files
    with `git add -N` first) and pass `--patch /tmp/candidate.patch`.
 2. Declare the files you meant to change so scope creep is caught.
-3. Run from an environment where the project and pytest import:
+3. Run from an environment where the project and its test runner are available:
 
 ```bash
 mark-skeptic --base <base-ref> --head HEAD \
@@ -31,6 +33,27 @@ mark-skeptic --base <base-ref> --head HEAD \
 
 Useful options: `--test-cmd 'python3 -m pytest -q tests/test_x.py'` (targeted tests; default is the
 test files you changed), `--gate-cmd '<full suite>'`, `--baseline-count N`, `--out-dir <dir>`.
+
+`--runner {auto,pytest,node,generic}` (default `auto`) picks the test runner. `auto` uses `pytest`
+when Python tests changed or `--test-cmd` runs pytest, `node` when `.test.mjs` / `.test.js` /
+`.test.cjs` files changed or `--test-cmd` starts with `node`, and `generic` for any other
+`--test-cmd`. Pass `--runner` explicitly in mixed repositories, because changed Python tests win.
+
+```bash
+# Node.js: targeted tests default to the changed node test files; default gate is node --test
+mark-skeptic --base <base-ref> --head HEAD --allowed-globs 'src/*' 'tests/*' \
+  --no-llm --allow-deterministic-only
+
+# Any other language or runner: --test-cmd is required (generic judges only the exit status)
+mark-skeptic --base <base-ref> --head HEAD --test-cmd 'cargo test' \
+  --allowed-globs 'src/*' 'tests/*' --no-llm --allow-deterministic-only
+```
+
+`--runner generic` without `--test-cmd` fails closed (`WEAK`). For generic runs, any clean
+non-zero exit on the reverted base counts as red, because the exit status does not show why
+the command failed. `--baseline-count` needs a pytest-style `N passed` summary. See the README
+for details.
+
 Reports go to `.mark-skeptic/` by default; do not commit them.
 
 ## Reading the result
