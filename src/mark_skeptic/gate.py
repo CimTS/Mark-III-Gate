@@ -40,7 +40,7 @@ def _structured_result(res: CaseRun, timeout: float, baseline_count: int | None,
 def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
              baseline_count: int | None = None, runner: str = "pytest",
              build_cmd: str | None = None, build_timeout: float | None = None,
-             junit_dir: str | None = None) -> GateResult:
+             junit_dir: str | None = None, nunit_xml: str | None = None) -> GateResult:
     """Run gate_cmd in the scratch tree. Output stays out of the report so verdicts are reproducible."""
     tmp = work.parent / "gate-tmp"
     tmp.mkdir(exist_ok=True)
@@ -58,6 +58,17 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
             from mark_skeptic import java_observer
             report_dirs = (junit_dir,) if junit_dir else ()
             res = java_observer.observe(work, gate_cmd, timeout, env=base_env, report_dirs=report_dirs)
+            return _structured_result(res, timeout, baseline_count)
+
+        if runner == "godot":
+            from mark_skeptic import godot_observer
+            res = godot_observer.observe(work, gate_cmd, timeout, env=base_env, junit_dir=junit_dir)
+            return _structured_result(res, timeout, baseline_count)
+
+        if runner == "unity":
+            from mark_skeptic import unity_observer
+            res = unity_observer.observe(work, gate_cmd, timeout, env=base_env,
+                                         nunit_xml=nunit_xml, junit_dir=junit_dir)
             return _structured_result(res, timeout, baseline_count)
 
         if runner == "junit":

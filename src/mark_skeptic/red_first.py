@@ -30,7 +30,8 @@ def restore(work: Path) -> None:
 
 def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float = TEST_TIMEOUT,
               runner: str = "pytest", build_cmd: str | None = None,
-              build_timeout: float | None = None, junit_dir: str | None = None):
+              build_timeout: float | None = None, junit_dir: str | None = None,
+              nunit_xml: str | None = None):
     if runner == "generic":
         from mark_skeptic import generic_observer
         return generic_observer.observe(work, test_cmd, timeout, env, changed=changed,
@@ -48,6 +49,15 @@ def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float
         report_dirs = (junit_dir,) if junit_dir else ()
         return java_observer.observe(work, test_cmd, timeout, env, changed=changed,
                                      report_dirs=report_dirs, build_cmd=build_cmd, build_timeout=build_timeout)
+    if runner == "godot":
+        from mark_skeptic import godot_observer
+        return godot_observer.observe(work, test_cmd, timeout, env, changed=changed,
+                                      build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
+    if runner == "unity":
+        from mark_skeptic import unity_observer
+        return unity_observer.observe(work, test_cmd, timeout, env, changed=changed,
+                                      build_cmd=build_cmd, build_timeout=build_timeout,
+                                      nunit_xml=nunit_xml, junit_dir=junit_dir)
     if build_cmd and build_cmd.strip():
         from mark_skeptic.generic_observer import run_build
         failed = run_build(work, build_cmd, timeout if build_timeout is None else build_timeout, env)
@@ -62,18 +72,20 @@ def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float
 def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_TIMEOUT, *,
           runner: str = "pytest", test_globs: tuple[str, ...] = (),
           build_cmd: str | None = None, build_timeout: float | None = None,
-          junit_dir: str | None = None) -> RedFirstResult:
+          junit_dir: str | None = None, nunit_xml: str | None = None) -> RedFirstResult:
     """Both runs must finish the same cases. A setup, import or collection failure cannot establish red."""
     try:
         fix = revert_fix(work, base, changed, multilang=runner != "pytest", test_globs=test_globs)
         reverted = (run_tests(work, test_cmd, changed=fix, timeout=timeout, runner=runner,
-                              build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
+                              build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                              nunit_xml=nunit_xml)
                     if fix else None)
     finally:
         restore(work)
     try:
         restored = run_tests(work, test_cmd, timeout=timeout, runner=runner,
-                             build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
+                             build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                             nunit_xml=nunit_xml)
     finally:
         restore(work)
     n = len(restored.cases)

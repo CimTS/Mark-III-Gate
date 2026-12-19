@@ -27,8 +27,15 @@ MAX_MUTANTS = 12
 MAX_WORKERS = 4
 MAX_WORKERS_LIMIT = 16
 MAX_SNIPPET = 4000
-_COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache")
+_COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".godot", "Library", "Temp", "Logs")
 NODE_CHECKED = (".js", ".mjs", ".cjs")
+_GODOT_UNRESOLVED_CONTEXT_RE = re.compile(
+    r"Preload file\b|res://|Could not find base class\b|Could not find type\b"
+    r"|Could not resolve\b|not declared in the current scope\b"
+    r"|Cannot find (?:member|property|constant|static)\b|not found in base\b"
+    r"|Cannot infer the type\b|Cannot load\b|Could not find class\b",
+    re.IGNORECASE,
+)
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
@@ -398,6 +405,46 @@ def node_syntax_error(path: str, text: str) -> bool:
             Path(tmp).unlink(missing_ok=True)
 
 
+def godot_syntax_error(path: str, text: str) -> bool:
+    """True only when 'godot --headless --check-only --script' positively reports a GDScript syntax error."""
+    godot = shutil.which("godot") or shutil.which("godot4")
+    if godot is None:
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="mark-gd-check-") as td:
+            td_path = Path(td)
+            name = PurePosixPath(path).name or "check.gd"
+            if not name.lower().endswith(".gd"):
+                name += ".gd"
+            script_path = td_path / name
+            script_path.write_text(text, encoding="utf-8")
+            env = {
+                **os.environ,
+                "XDG_CONFIG_HOME": str(td_path / "xdg_config"),
+                "XDG_DATA_HOME": str(td_path / "xdg_data"),
+            }
+            p = subprocess.run(
+                [godot, "--headless", "--check-only", "--script", str(script_path)],
+                capture_output=True, text=True, errors="replace", timeout=30, check=False,
+                stdin=subprocess.DEVNULL, env=env,
+            )
+    except (OSError, subprocess.TimeoutExpired, UnicodeEncodeError):
+        return False
+    if p.returncode == 0:
+        return False
+    combined = (p.stdout or "") + "\n" + (p.stderr or "")
+    parse_errors = re.findall(r"Parse Error:\s*(.+)", combined)
+    if parse_errors:
+        # Godot runs its full syntax parser before semantic analysis; any unresolved project-context
+        # error means the file parsed cleanly and only lacked project class_name/res:// context.
+        return not any(_GODOT_UNRESOLVED_CONTEXT_RE.search(err) for err in parse_errors)
+    return (
+        "Failed to load script" in combined
+        and "Parse error" in combined
+        and not _GODOT_UNRESOLVED_CONTEXT_RE.search(combined)
+    )
+
+
 def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, *,
              multilang: bool = False, test_globs: tuple[str, ...] = ()) -> str:
     """'' when the candidate may run, else why it is inadmissible."""
@@ -432,12 +479,16 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, 
     elif (multilang and spec.path.endswith(NODE_CHECKED)
           and node_syntax_error(spec.path, text.replace(spec.old, spec.new, 1))):
         return "mutant is not valid JavaScript"
+    elif (multilang and spec.path.endswith(".gd")
+          and godot_syntax_error(spec.path, text.replace(spec.old, spec.new, 1))):
+        return "mutant is not valid GDScript"
     return ""
 
 
 def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str, original,
              timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
-             build_timeout: float | None = None, junit_dir: str | None = None) -> MutantResult:
+             build_timeout: float | None = None, junit_dir: str | None = None,
+             nunit_xml: str | None = None) -> MutantResult:
     copy = scratch / f"slot-{slot}"
     slot_tmp = scratch / f"slot-{slot}-tmp"
     try:
@@ -450,7 +501,8 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
         target.write_bytes(mutated.encode("utf-8"))
         proc = run_tests(copy, test_cmd, {**os.environ, "TMPDIR": str(slot_tmp)},
                          changed=(spec.path,), timeout=timeout, runner=runner,
-                         build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
+                         build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                         nunit_xml=nunit_xml)
         if proc.ok:
             return MutantResult(spec, "survived")
         # "callfail": rc == 1, no collection/deselection problems, every case passed setup and
@@ -476,7 +528,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
                 max_mutants: int = MAX_MUTANTS, timeout: float = TEST_TIMEOUT,
                 runner: str = "pytest", test_globs: tuple[str, ...] = (),
                 build_cmd: str | None = None, build_timeout: float | None = None,
-                junit_dir: str | None = None,
+                junit_dir: str | None = None, nunit_xml: str | None = None,
                 mutant_workers: int = MAX_WORKERS) -> tuple[MutantResult, ...]:
     """Inadmissible and trivial specs are reported, not run; survivors/errors are rerun serially."""
     specs = list(specs)[: max(0, max_mutants)]
@@ -523,7 +575,8 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
                     control_tmp.mkdir()
                     run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control_tmp)},
                                     timeout=timeout, runner=runner, build_cmd=build_cmd,
-                                    build_timeout=build_timeout, junit_dir=junit_dir)
+                                    build_timeout=build_timeout, junit_dir=junit_dir,
+                                    nunit_xml=nunit_xml)
                     cases = run.cases if run.ok else frozenset()
                 finally:
                     shutil.rmtree(control, ignore_errors=True)
@@ -534,13 +587,15 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         first = list(pool.map(
             lambda i: _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
-                               build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir),
+                               build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                               nunit_xml=nunit_xml),
             runnable,
         ))
     for i, r in zip(runnable, first):
         results[i] = (
             _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
-                     build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
+                     build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                     nunit_xml=nunit_xml)
             if r.status in ("survived", "error") else r
         )
     return tuple(r for r in results if r is not None)

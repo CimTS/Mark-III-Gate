@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import os
 import shlex
+import shutil
 import sys
 from pathlib import Path, PurePosixPath
 
@@ -16,11 +17,16 @@ from mark_skeptic.models import EXIT_CODES, Evidence, GateResult, IdentityResult
 from mark_skeptic.report import report_name, write_report
 from mark_skeptic.verdict import decide
 
-RUNNERS = ("auto", "pytest", "node", "java", "junit", "tap", "generic")
+RUNNERS = ("auto", "pytest", "node", "java", "godot", "unity", "junit", "tap", "generic")
 NODE_TEST_SUFFIXES = (".test.mjs", ".test.js", ".test.cjs")
 JAVA_CMD_NAMES = frozenset({"gradle", "gradlew", "gradlew.bat", "mvn", "mvnw", "mvnw.cmd"})
 JAVA_GRADLE_MARKERS = ("gradlew", "build.gradle", "build.gradle.kts")
 JAVA_MAVEN_MARKERS = ("mvnw", "pom.xml")
+GODOT_CMD_NAMES = frozenset({"godot", "godot4", "gdtest.sh", "run_gd_tests.sh"})
+GODOT_WRAPPERS = ("tools/gdtest.sh", "tools/run_gd_tests.sh")
+UNITY_CMD_NAMES = frozenset({"unity", "unity-editor", "unity.exe"})
+UNITY_WRAPPERS = ("tools/unity-test.sh", "tools/run_unity_tests.sh", "tools/test_unity.sh")
+_SHELL_WRAPPERS = frozenset({"bash", "sh", "zsh", "env"})
 
 
 def _mutant_workers(value: str) -> int:
@@ -77,9 +83,9 @@ def build_parser() -> argparse.ArgumentParser:
                    "Gradle/Maven targeted test command for java)")
     t.add_argument("--runner", choices=RUNNERS, default="auto",
                    help="test runner for red-first, mutants and the default gate (default: auto). "
-                   "auto: when --test-cmd is given, classifies --test-cmd first (pytest, node, java, "
+                   "auto: when --test-cmd is given, classifies --test-cmd first (pytest, node, java, godot, unity, "
                    "junit when --junit-dir is also given, else generic); without --test-cmd, falls back "
-                   "to changed test files (Python, Node, Java) and Gradle/Maven build markers. "
+                   "to changed test files (Python, Node, Java, Godot, Unity) and project markers. "
                    "Explicit --runner always wins in mixed-language repositories.")
     t.add_argument("--test-globs", nargs="+", action="extend", default=[], metavar="GLOB",
                    help="fnmatch globs identifying test files (overrides heuristic test-path classification "
@@ -91,15 +97,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="timeout in seconds for --build-cmd (default: --test-timeout)")
     t.add_argument("--junit-dir", default=None, metavar="DIR",
                    help="directory containing JUnit XML reports (for --runner junit or extra reports for "
-                   "--runner java; env fallback: MARK_SKEPTIC_JUNIT_DIR)")
+                   "--runner java/godot/unity; env fallback: MARK_SKEPTIC_JUNIT_DIR)")
+    t.add_argument("--nunit-xml", default=None, metavar="PATH",
+                   help="NUnit3 XML test results path (for --runner unity; env fallback: MARK_SKEPTIC_NUNIT_XML)")
     t.add_argument("--test-timeout", type=float, default=red_first.TEST_TIMEOUT, metavar="S")
     t.add_argument("--gate-cmd", help="full-suite gate command run with bash in the scratch tree "
                    "(default: '<python> -m pytest -q -p no:cacheprovider' for pytest, "
-                   "'node --test' for node, or Gradle/Maven full test command for java)")
+                   "'node --test' for node, or project test wrapper for java/godot/unity)")
     t.add_argument("--no-gate", action="store_true", help="skip the full-suite gate (noted in the report)")
     t.add_argument("--baseline-count", type=int, metavar="N",
-                   help="minimum passed test count the gate must report (pytest summary, JUnit XML, TAP, or node); "
-                   "fewer counts as dropped tests")
+                   help="minimum passed test count the gate must report (pytest summary, JUnit/NUnit XML, "
+                   "Godot, TAP, or node); fewer counts as dropped tests")
     t.add_argument("--gate-timeout", type=float, default=gate.GATE_TIMEOUT, metavar="S")
     m = p.add_argument_group("mutation testing")
     m.add_argument("--llm-url", default=env("MARK_SKEPTIC_LLM_URL"),
@@ -163,8 +171,82 @@ def _has_java_build_markers(work: Path) -> bool:
     return any((work / marker).is_file() for marker in (*JAVA_GRADLE_MARKERS, *JAVA_MAVEN_MARKERS))
 
 
+def _first_wrapped_arg(args: list[str]) -> str | None:
+    exe = Path(args[0]).name.lower()
+    if exe not in _SHELL_WRAPPERS:
+        return None
+    for arg in args[1:]:
+        if arg.startswith("-"):
+            continue
+        if exe == "env" and "=" in arg:
+            continue
+        return arg
+    return None
+
+
+def _is_godot_cmd(test_cmd: str | None) -> bool:
+    if not test_cmd:
+        return False
+    try:
+        args = shlex.split(test_cmd)
+    except ValueError:
+        return False
+    if not args:
+        return False
+    if Path(args[0]).name.lower() in GODOT_CMD_NAMES:
+        return True
+    wrapped = _first_wrapped_arg(args)
+    if wrapped and Path(wrapped).name.lower() in GODOT_CMD_NAMES:
+        return True
+    for arg in args:
+        norm = scope.normalize(arg).lower()
+        if norm.endswith(("addons/gdunit4/runtest.sh", "gut_cmdln.gd")):
+            return True
+    return False
+
+
+def _is_unity_script_name(name: str) -> bool:
+    low = name.lower()
+    return low in UNITY_CMD_NAMES or (low.endswith(".sh") and "unity" in low and "test" in low)
+
+
+def _is_unity_cmd(test_cmd: str | None) -> bool:
+    if not test_cmd:
+        return False
+    try:
+        args = shlex.split(test_cmd)
+    except ValueError:
+        return False
+    if not args:
+        return False
+    if _is_unity_script_name(Path(args[0]).name):
+        return True
+    wrapped = _first_wrapped_arg(args)
+    if wrapped and _is_unity_script_name(Path(wrapped).name):
+        return True
+    for arg in args:
+        low = arg.lower()
+        if low in ("-runtests", "-testresults", "--test-results") or low.startswith(
+            ("-testresults=", "--test-results=")
+        ):
+            return True
+    return False
+
+
+def _has_godot_markers(work: Path) -> bool:
+    return (work / "project.godot").is_file()
+
+
+def _has_unity_project_version(work: Path) -> bool:
+    return (work / "ProjectSettings" / "ProjectVersion.txt").is_file()
+
+
+def _has_unity_markers(work: Path) -> bool:
+    return _has_unity_project_version(work) and (work / "Assets").is_dir()
+
+
 def select_runner(requested: str, changed, test_cmd: str | None, work: Path | None = None, *,
-                  junit_dir: str | None = None) -> str:
+                  junit_dir: str | None = None, nunit_xml: str | None = None) -> str:
     """Resolve --runner auto: classify explicit --test-cmd first, else changed files and build markers."""
     if requested != "auto":
         return requested
@@ -175,6 +257,12 @@ def select_runner(requested: str, changed, test_cmd: str | None, work: Path | No
             return "node"
         if _is_java_cmd(test_cmd):
             return "java"
+        if _is_godot_cmd(test_cmd):
+            return "godot"
+        if _is_unity_cmd(test_cmd):
+            return "unity"
+        if nunit_xml and str(nunit_xml).strip():
+            return "unity"
         if junit_dir and str(junit_dir).strip():
             return "junit"
         return "generic"
@@ -184,6 +272,14 @@ def select_runner(requested: str, changed, test_cmd: str | None, work: Path | No
         return "node"
     if any(scope.is_java_test_path(p) for p in changed):
         return "java"
+    if any(scope.is_godot_test_path(p) for p in changed):
+        return "godot"
+    if work is not None and _has_unity_project_version(work) and any(scope.is_unity_test_path(p) for p in changed):
+        return "unity"
+    if work is not None and _has_godot_markers(work):
+        return "godot"
+    if work is not None and _has_unity_markers(work):
+        return "unity"
     if work is not None and _has_java_build_markers(work):
         return "java"
     return "pytest"
@@ -228,6 +324,70 @@ def default_java_gate_cmd(work: Path) -> str:
     return ""
 
 
+def _godot_bin() -> str:
+    if shutil.which("godot"):
+        return "godot"
+    if shutil.which("godot4"):
+        return "godot4"
+    return "godot"
+
+
+def default_godot_cmd(work: Path, changed, *, test_globs: tuple[str, ...] = ()) -> str:
+    tests = [
+        p for p in changed
+        if (p.endswith(".gd") and scope.is_test_file(p, multilang=True, test_globs=test_globs)
+            if test_globs else scope.is_godot_test_path(p))
+        and (work / p).is_file()
+    ]
+    for rel in GODOT_WRAPPERS:
+        if (work / rel).is_file():
+            if tests:
+                return " ".join(["bash", rel, *map(shlex.quote, tests)])
+            return f"bash {rel}"
+    if (work / "addons" / "gdUnit4" / "runtest.sh").is_file():
+        if tests:
+            return " ".join(["bash", "addons/gdUnit4/runtest.sh", *(f"-a {shlex.quote(t)}" for t in tests)])
+        target = "tests" if (work / "tests").is_dir() else ("test" if (work / "test").is_dir() else ".")
+        return f"bash addons/gdUnit4/runtest.sh -a {target}"
+    if (work / "addons" / "gut" / "gut_cmdln.gd").is_file():
+        exe = _godot_bin()
+        if tests:
+            return " ".join([
+                exe, "--headless", "-s", "addons/gut/gut_cmdln.gd",
+                *(f"-gtest={shlex.quote('res://' + scope.normalize(t))}" for t in tests),
+                "-gexit",
+            ])
+        return f"{exe} --headless -s addons/gut/gut_cmdln.gd -gexit"
+    return ""
+
+
+def default_godot_gate_cmd(work: Path) -> str:
+    for rel in GODOT_WRAPPERS:
+        if (work / rel).is_file():
+            return f"bash {rel}"
+    if (work / "addons" / "gdUnit4" / "runtest.sh").is_file():
+        target = "tests" if (work / "tests").is_dir() else ("test" if (work / "test").is_dir() else ".")
+        return f"bash addons/gdUnit4/runtest.sh -a {target}"
+    if (work / "addons" / "gut" / "gut_cmdln.gd").is_file():
+        return f"{_godot_bin()} --headless -s addons/gut/gut_cmdln.gd -gexit"
+    return ""
+
+
+def default_unity_cmd(work: Path, changed=(), *, test_globs: tuple[str, ...] = ()) -> str:
+    del changed, test_globs
+    for rel in UNITY_WRAPPERS:
+        if (work / rel).is_file():
+            return f"bash {rel}"
+    return ""
+
+
+def default_unity_gate_cmd(work: Path) -> str:
+    for rel in UNITY_WRAPPERS:
+        if (work / rel).is_file():
+            return f"bash {rel}"
+    return ""
+
+
 def default_node_cmd(work: Path, changed, *, test_globs: tuple[str, ...] = ()) -> str:
     tests = [p for p in changed if p.endswith(NODE_TEST_SUFFIXES)
              and scope.is_test_file(p, multilang=True, test_globs=test_globs)
@@ -259,11 +419,16 @@ def pipeline(args, root: Path) -> Evidence:
         return Evidence(ident, sc, llm=llm_status, allow_deterministic_only=allow)
     test_globs = tuple(args.test_globs)
     build_timeout = args.build_timeout if args.build_timeout is not None else args.test_timeout
-    runner = select_runner(args.runner, ident.changed, args.test_cmd, work=work, junit_dir=args.junit_dir)
+    runner = select_runner(args.runner, ident.changed, args.test_cmd, work=work,
+                           junit_dir=args.junit_dir, nunit_xml=args.nunit_xml)
     if runner == "node":
         test_cmd = args.test_cmd or default_node_cmd(work, ident.changed, test_globs=test_globs)
     elif runner == "java":
         test_cmd = args.test_cmd or default_java_cmd(work, ident.changed, test_globs=test_globs)
+    elif runner == "godot":
+        test_cmd = args.test_cmd or default_godot_cmd(work, ident.changed, test_globs=test_globs)
+    elif runner == "unity":
+        test_cmd = args.test_cmd or default_unity_cmd(work, ident.changed, test_globs=test_globs)
     elif runner in ("generic", "junit", "tap"):
         test_cmd = args.test_cmd or ""
     else:
@@ -279,26 +444,39 @@ def pipeline(args, root: Path) -> Evidence:
             cmd = "node --test"
         elif runner == "java":
             cmd = default_java_gate_cmd(work) or test_cmd
+        elif runner == "godot":
+            cmd = default_godot_gate_cmd(work) or test_cmd
+        elif runner == "unity":
+            cmd = default_unity_gate_cmd(work) or test_cmd
         elif runner in ("generic", "junit", "tap"):
             cmd = test_cmd
         else:
             cmd = f"{shlex.quote(args.python)} -m pytest -q -p no:cacheprovider"
         if runner == "java" and not cmd:
             gate_res = GateResult(True, False, 0, None, "java runner needs --gate-cmd or a Gradle/Maven build file")
+        elif runner == "godot" and not cmd:
+            gate_res = GateResult(True, False, 0, None, "godot runner needs --gate-cmd or a Godot test wrapper")
+        elif runner == "unity" and not cmd:
+            gate_res = GateResult(True, False, 0, None, "unity runner needs --test-cmd or a unity test wrapper")
         else:
             gate_res = gate.run_gate(work, cmd, timeout=args.gate_timeout,
                                      baseline_count=args.baseline_count, runner=runner,
                                      build_cmd=args.build_cmd, build_timeout=build_timeout,
-                                     junit_dir=args.junit_dir)
+                                     junit_dir=args.junit_dir, nunit_xml=args.nunit_xml)
             red_first.restore(work)
     if test_cmd:
         red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout,
                               runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
-                              build_timeout=build_timeout, junit_dir=args.junit_dir)
+                              build_timeout=build_timeout, junit_dir=args.junit_dir,
+                              nunit_xml=args.nunit_xml)
     elif runner in ("generic", "junit", "tap"):
         red = RedFirstResult(False, False, False, f"{runner} runner needs --test-cmd")
     elif runner == "java":
         red = RedFirstResult(False, False, False, "no Gradle/Maven build file in the repo and no --test-cmd")
+    elif runner == "godot":
+        red = RedFirstResult(False, False, False, "no Godot test runner found in the repo and no --test-cmd")
+    elif runner == "unity":
+        red = RedFirstResult(False, False, False, "unity runner needs --test-cmd or a unity test wrapper")
     else:
         red = RedFirstResult(False, False, False, "no test files in the patch and no --test-cmd")
     found = ()
@@ -323,6 +501,7 @@ def pipeline(args, root: Path) -> Evidence:
                                         max_mutants=args.max_mutants, timeout=args.test_timeout,
                                         runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
                                         build_timeout=build_timeout, junit_dir=args.junit_dir,
+                                        nunit_xml=args.nunit_xml,
                                         mutant_workers=args.mutant_workers)
         except llm.LlmError as exc:
             llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code, detail=exc.detail)

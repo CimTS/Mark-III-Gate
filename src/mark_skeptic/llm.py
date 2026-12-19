@@ -78,7 +78,7 @@ def mutant_prompt(max_items: int = MAX_MUTANTS) -> str:
         "Each mutant gives a repository-relative file path, an exact 'old' snippet that occurs exactly once in "
         "that file after the patch and lies on a line the patch added or changed, and a behaviour-changing 'new' "
         "snippet. Keep the file syntactically valid.\n"
-        "The production code may be in any language (for example Python, JavaScript, TypeScript, CSS, Go or Rust); "
+        "The production code may be in any language (for example Python, JavaScript, TypeScript, GDScript, C#, CSS, Go or Rust); "
         "never propose mutants of test files or lockfiles.\n"
         "NEVER propose semantically equivalent or unkillable mutants, including:\n"
         "- comment-only, formatting, or whitespace-only edits;\n"
