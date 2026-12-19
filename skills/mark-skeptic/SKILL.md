@@ -76,6 +76,12 @@ Optional flags: `--build-timeout S` (default: `--test-timeout`), `--test-globs G
 a production file, such as Rust `#[cfg(test)]` in `src/lib.rs`, count as production code, so
 keep them in separate test files for red-first.
 
+With an LLM, `--max-mutants N` (default 12) is a ceiling: the number of mutants requested is
+scaled down to the added non-blank, non-comment production lines in the diff (at least 2,
+never above the ceiling). Mutants that only change comments or whitespace are reported as
+`trivial` and not run. Ollama requests are sent with `"think": false`;
+OpenAI-compatible requests never send `think`. See the README for details.
+
 `--runner generic` without `--test-cmd` fails closed (`WEAK`). For generic runs, any clean
 non-zero exit on the reverted base counts as red, because the exit status does not show why
 the command failed. `--runner java` requires fresh JUnit XML reports and verified assertion

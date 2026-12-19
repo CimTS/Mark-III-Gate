@@ -40,10 +40,13 @@ first, so compile errors are never mistaken for test failures.
    `--test-cmd` itself for `generic`, `junit` and `tap`. For `java` and `junit`, the gate
    validates fresh JUnit XML and derives `--baseline-count` from executed passing test
    cases; for `tap`, from executed passing TAP points.
-5. **Bounded mutation testing (optional).** An LLM proposes up to 12 single-edit mutants. Each is
+5. **Bounded mutation testing (optional).** An LLM proposes at most 12 single-edit mutants
+   (`--max-mutants N`); for small diffs the cap is scaled down to the number of changed
+   production lines (see **Mutant budget** under
+   [Multi-language mutation testing](#multi-language-mutation-testing)). Each is
    validated (changed production file only, exact unique match, actual edits on patch-touched
    lines, whole-line insertions adjacent to them, still syntactically valid where checkable,
-   not whitespace-only), applied in an isolated copy, and run against the
+   not comment-only or whitespace-only), applied in an isolated copy, and run against the
    targeted tests. Any surviving or non-compiling/errored mutant makes the verdict `WEAK`.
 6. **Deterministic report.** Markdown with no timestamps, paths or raw logs, plus a
    `.sha256` sidecar. Same evidence, same bytes.
@@ -347,6 +350,51 @@ production change stays the same sends the same prompt bytes, so the mutant set 
 churn. LLM requests use `temperature: 0` and `seed: 0` (Ollama `options`, and
 OpenAI-compatible payloads).
 
+**Mutant budget.** `--max-mutants N` (default 12) is the ceiling, not a target. Before asking
+the model, Mark III counts the added, non-blank, non-comment production lines in the diff
+(`count_changed_prod_lines`) and derives an effective cap (`effective_max_mutants`):
+`max(1, min(ceiling, max(2, prod_lines)))`, where `ceiling` is `max(1, --max-mutants)`.
+A diff with one changed production line therefore allows 2 mutants, a diff with 4 allows 4,
+and larger diffs are capped at the ceiling. If no such production line is counted, the cap is
+the ceiling. The same cap is written into the JSON schema (`maxItems`) and the prompt
+("at most N; fewer is better — NEVER pad the list"), and proposals beyond it are dropped.
+
+- Only `+` lines inside hunks of production files are counted. Test files and lockfiles are
+  skipped, using the same `--runner` and `--test-globs` rules as mutant admissibility (with
+  the `pytest` runner only Python test-file conventions apply). Deleted files (`+++ /dev/null`)
+  and binary sections (`Binary files ... differ`, `GIT binary patch`) are skipped. The count
+  uses the same diff excerpt as the prompt (the first 60,000 characters).
+- Comment detection follows the file extension. In C-like languages (`//` and `/* ... */`),
+  C `#include` / `#define` lines, Rust `#[...]` attributes and CSS `#id` selectors count as
+  code, and block comments are tracked across lines; comment markers inside string literals
+  on the same line are ignored. In other languages, a line whose first non-blank character
+  is `#` is a comment.
+
+The prompt also tells the model never to propose semantically equivalent or unkillable
+mutants: comment-only, formatting or whitespace-only edits; equivalent path/string-joining or
+formatting idioms; mutations to dead or unreachable fallback branches; and changes to default
+initializers that are overwritten before first read.
+
+**Trivial mutants.** A mutant whose `old` and `new` are identical, or that differs only in
+comments or whitespace, is reported as `trivial` and never run, so it cannot survive or
+count as a kill. The check (`is_trivial`) normalizes both snippets for the mutant's file
+type: it removes `#` comments in Python, GDScript, shell, YAML, Ruby and similar languages,
+`//` and `/* ... */` comments in C-like languages (Rust block comments may nest), and
+`/* ... */` comments in CSS, and drops whitespace except where removing it would join two
+words or two identical operator characters (`a b` vs `ab`, `+ +` vs `++`). String literals are kept
+verbatim, including triple-quoted strings, Rust raw strings, C# verbatim strings and Go raw
+strings. So edits inside strings (even `#` or `//` inside them), Python `//` floor division,
+C/C# preprocessor lines, Rust attributes, CSS `#` selectors, shell `${#arr}` / `$#`,
+commenting out code, and token-pasting edits are real mutants, not trivial ones.
+
+**Mutant temp directories.** In the scratch `mutants/` directory, each mutant runs in its
+own copy of the tree (`slot-<N>`), and its `TMPDIR` points to a sibling directory
+(`slot-<N>-tmp`) outside that copy. The unmodified control run likewise uses
+`unmodified` with `TMPDIR` set to `unmodified-tmp`. Because the temp
+directory is not inside the project copy, a nested test runner started from a `tmp_path`
+directory cannot pick up the project's `pyproject.toml` or other config as its rootdir.
+The temp directories are removed after each run.
+
 ## LLM mutation testing
 
 ```bash
@@ -362,6 +410,10 @@ mark-skeptic --base main --head HEAD --llm-url http://localhost:8080/v1 --llm-mo
 else as Ollama; force it with `--llm-api ollama|openai`. `MARK_SKEPTIC_LLM_URL`,
 `MARK_SKEPTIC_LLM_MODEL` and `MARK_SKEPTIC_LLM_API` set defaults. The model only proposes
 mutants; test results decide.
+
+**Thinking models.** Ollama `/api/chat` requests are sent with `"think": false`, so
+models that support thinking do not spend the response on a reasoning trace. OpenAI-compatible
+`/v1/chat/completions` requests never include `think`.
 
 Transient transport failures are retried once after a 1 second pause: HTTP 408, 429, 500,
 502, 503 or 504, and connection-level errors (`URLError`, HTTP protocol errors, timeouts and
