@@ -315,6 +315,121 @@ def test_godot_observer_runtime_script_errors():
     assert godot_observer.classify_godot_output(100, test_err, changed=("scripts/calc.gd",)).outcome == "callfail"
 
 
+def test_godot_observer_gdunit4_soft_assertions_and_summary_errors():
+    assert importlib.util.find_spec("mark_skeptic.godot_observer") is not None
+    godot_observer = importlib.import_module("mark_skeptic.godot_observer")
+
+    # 1. Soft assertions: 1 FAILED test case with 2 failed assertions (summary reports 2 failures)
+    soft_single = (
+        "Run Test Suite: res://tests/gdunit/test_wire.gd\n"
+        "  res://tests/gdunit/test_wire.gd > test_pick PASSED 17ms\n"
+        "  res://tests/gdunit/test_wire.gd > test_zoom PASSED 34ms\n"
+        "  res://tests/gdunit/test_wire.gd > test_water FAILED 2ms\n"
+        "  Expecting: 'true' but is 'false'\tat 'test_water' in res://tests/gdunit/test_wire.gd:63"
+        "  Expecting: 'false' but is 'true'\tat 'test_water' in res://tests/gdunit/test_wire.gd:65\n"
+        "Overall Summary: 3 test cases | 0 errors | 2 failures | 0 flaky | 0 skipped | 0 orphans |\n"
+    )
+    r_soft = godot_observer.classify_godot_output(100, soft_single, changed=("scripts/input.gd",))
+    assert r_soft.outcome == "assertion" and len(r_soft.cases) == 3
+
+    # 2. Runtime SCRIPT ERROR in test code alongside real Expecting: assertion failures (1 errors | 2 failures)
+    err_plus_assert = (
+        "Run Test Suite: res://tests/gdunit/test_wire.gd\n"
+        "ERROR: Node not found: \"FarmInput\"\n"
+        "SCRIPT ERROR: Invalid access to property or key 'grid' on a base object of type 'null instance'.\n"
+        "          at: test_pick (res://tests/gdunit/test_wire.gd:27)\n"
+        "  res://tests/gdunit/test_wire.gd > test_pick FAILED 9ms\n"
+        "  Expecting: 'true' but is 'false'\tat 'test_pick' in res://tests/gdunit/test_wire.gd:26\n"
+        "  res://tests/gdunit/test_wire.gd > test_zoom FAILED 34ms\n"
+        "  Expecting: '1' but is '0'\tat 'test_zoom' in res://tests/gdunit/test_wire.gd:50\n"
+        "  res://tests/gdunit/test_wire.gd > test_water PASSED 2ms\n"
+        "Overall Summary: 3 test cases | 1 errors | 2 failures | 0 flaky | 0 skipped | 0 orphans |\n"
+    )
+    r_err_assert = godot_observer.classify_godot_output(
+        100, err_plus_assert, changed=("scripts/scene.gd", "scripts/input.gd")
+    )
+    assert r_err_assert.outcome == "assertion" and len(r_err_assert.cases) == 3
+
+    # 3. Runtime SCRIPT ERROR in changed production file with real GdUnit4 "1 errors | 0 failures" -> production
+    prod_err_gd4 = (
+        "SCRIPT ERROR: Invalid access to property or key 'grid' on a base object of type 'null instance'.\n"
+        "          at: tap (res://scripts/input.gd:15)\n"
+        "  res://tests/gdunit/test_wire.gd > test_pick FAILED 5ms\n"
+        "Overall Summary: 1 test cases | 1 errors | 0 failures | 0 flaky | 0 skipped | 0 orphans |\n"
+    )
+    assert godot_observer.classify_godot_output(100, prod_err_gd4, changed=("scripts/input.gd",)).outcome == "production"
+
+    # 4. Runtime SCRIPT ERROR in test code with "1 errors | 0 failures" and no assertion -> callfail
+    test_err_gd4 = (
+        "SCRIPT ERROR: Invalid access to property or key 'grid' on a base object of type 'null instance'.\n"
+        "          at: test_pick (res://tests/gdunit/test_wire.gd:15)\n"
+        "  res://tests/gdunit/test_wire.gd > test_pick FAILED 5ms\n"
+        "Overall Summary: 1 test cases | 1 errors | 0 failures | 0 flaky | 0 skipped | 0 orphans |\n"
+    )
+    assert godot_observer.classify_godot_output(100, test_err_gd4, changed=("scripts/input.gd",)).outcome == "callfail"
+
+    # 5. Nonexistent function in test code with "1 errors | 1 failures" still fails closed as incomplete
+    nonexist_gd4 = (
+        "SCRIPT ERROR: Invalid call. Nonexistent function 'missing_fn' in base 'Node'.\n"
+        "          at: test_pick (res://tests/gdunit/test_wire.gd:15)\n"
+        "  res://tests/gdunit/test_wire.gd > test_pick FAILED 5ms\n"
+        "  Expecting: 'true' but is 'false'\n"
+        "Overall Summary: 1 test cases | 1 errors | 1 failures | 0 flaky | 0 skipped | 0 orphans |\n"
+    )
+    assert godot_observer.classify_godot_output(100, nonexist_gd4, changed=("scripts/input.gd",)).outcome == "incomplete"
+
+    # 6. Unexplained "1 errors | 0 failures" (or "1 errors" without failures) with NO SCRIPT ERROR fails closed
+    for err_only in (
+        (
+            "  res://tests/gdunit/test_wire.gd > test_pick FAILED 5ms\n"
+            "Overall Summary: 1 test cases | 1 errors | 0 failures | 0 flaky | 0 skipped | 0 orphans |\n"
+        ),
+        (
+            "  res://tests/gdunit/test_wire.gd > test_pick FAILED 5ms\n"
+            "Overall Summary: 1 test cases | 1 errors |\n"
+        ),
+    ):
+        assert godot_observer.classify_godot_output(100, err_only, changed=("scripts/input.gd",)).outcome == "incomplete"
+
+    # 7. Exact boundary: 2 FAILED cases with 1 error + 1 failure (1 + 1 == 2) is accepted
+    exact_sum = (
+        "SCRIPT ERROR: Invalid access to property or key 'grid' on a base object of type 'null instance'.\n"
+        "          at: test_a (res://tests/gdunit/test_wire.gd:10)\n"
+        "  res://tests/gdunit/test_wire.gd > test_a FAILED 2ms\n"
+        "  res://tests/gdunit/test_wire.gd > test_b FAILED 2ms\n"
+        "  Expecting: 'true' but is 'false'\n"
+        "Overall Summary: 2 test cases | 1 errors | 1 failures | 0 flaky | 0 skipped | 0 orphans |\n"
+    )
+    assert godot_observer.classify_godot_output(100, exact_sum, changed=("scripts/input.gd",)).outcome == "assertion"
+
+    # 8. Failing run without Overall Summary still classifies as assertion
+    no_summary_fail = (
+        "  res://tests/gdunit/test_wire.gd > test_pick FAILED 5ms\n"
+        "  Expecting: 'true' but is 'false'\n"
+    )
+    assert godot_observer.classify_godot_output(100, no_summary_fail).outcome == "assertion"
+
+    # 9. Fail-closed summary contradictions
+    contradictions = [
+        # Passing run with stealth summary errors
+        (0, "res://tests/gdunit/test_a.gd > test_x PASSED 1ms\nOverall Summary: 1 test cases | 1 errors | 0 failures |\n"),
+        # Passing run with stealth summary failures
+        (0, "res://tests/gdunit/test_a.gd > test_x PASSED 1ms\nOverall Summary: 1 test cases | 0 errors | 1 failures |\n"),
+        # Failing run where summary under-reports (2 FAILED cases, only 1 failure + 0 errors)
+        (100, (
+            "res://tests/gdunit/test_a.gd > test_x FAILED 1ms\n"
+            "res://tests/gdunit/test_a.gd > test_y FAILED 1ms\n"
+            "Overall Summary: 2 test cases | 0 errors | 1 failures |\n"
+        )),
+        # Failing run with only summary_failed=0 (no errors field)
+        (100, "res://tests/gdunit/test_a.gd > test_x FAILED 1ms\nOverall Summary: 1 test cases | 0 failures |\n"),
+        # Failing run with only summary_errors=0 (no failures field)
+        (100, "res://tests/gdunit/test_a.gd > test_x FAILED 1ms\nOverall Summary: 1 test cases | 0 errors |\n"),
+    ]
+    for rc, out in contradictions:
+        assert godot_observer.classify_godot_output(rc, out).outcome == "incomplete", (rc, out)
+
+
 def test_godot_observer_gut_pass_fail_pending_and_zero():
     assert importlib.util.find_spec("mark_skeptic.godot_observer") is not None
     godot_observer = importlib.import_module("mark_skeptic.godot_observer")

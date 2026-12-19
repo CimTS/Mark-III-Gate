@@ -215,11 +215,14 @@ def _analyze_script_errors(clean_out: str, changed: Iterable[str]) -> str:
     return "callfail"
 
 
-def _parse_gdunit_cli(clean_out: str) -> tuple[bool, set[str], int, int, int, int] | None:
+def _parse_gdunit_cli(
+    clean_out: str,
+) -> tuple[bool, set[str], int, int, int, int, int | None, int | None] | None:
     """Parse GdUnit4 CLI output.
 
     Returns None when output does not look like GdUnit4 at all;
-    returns (valid, case_keys, passed, failed, errored, skipped) otherwise.
+    returns (valid, case_keys, passed, failed, errored, skipped,
+    summary_failed, summary_errors) otherwise.
     """
     lines = clean_out.splitlines()
     current_suite = ""
@@ -283,19 +286,25 @@ def _parse_gdunit_cli(clean_out: str) -> tuple[bool, set[str], int, int, int, in
     if not cases and not saw_summary:
         return None
     if duplicate or not cases:
-        return (False, cases, passed, failed, errored, skipped)
+        return (False, cases, passed, failed, errored, skipped, summary_failed, summary_errors)
     if saw_summary:
         if summary_total == 0 or (summary_total is not None and len(cases) != summary_total):
             summary_valid = False
         if summary_skipped is not None and summary_skipped > 0:
             summary_valid = False
-        if summary_errors is not None and summary_errors > 0:
-            summary_valid = False
         if summary_passed is not None and summary_passed != passed:
             summary_valid = False
-        if summary_failed is not None and summary_failed != failed:
-            summary_valid = False
-    return (summary_valid, cases, passed, failed, errored, skipped)
+        if failed == 0:
+            if summary_errors is not None and summary_errors > 0:
+                summary_valid = False
+            if summary_failed is not None and summary_failed > 0:
+                summary_valid = False
+        elif summary_failed is not None or summary_errors is not None:
+            # GdUnit4 uses soft assertions, so Overall Summary counts total
+            # failed assertions and runtime errors across all failing cases.
+            if (summary_failed or 0) + (summary_errors or 0) < failed:
+                summary_valid = False
+    return (summary_valid, cases, passed, failed, errored, skipped, summary_failed, summary_errors)
 
 
 def _parse_gut_cli(clean_out: str) -> tuple[bool, set[str], int, int, int] | None:
@@ -395,7 +404,9 @@ def _parse_gut_cli(clean_out: str) -> tuple[bool, set[str], int, int, int] | Non
 
 def _finalize_parsed(rc: int, clean_out: str, cases: set[str], *,
                      passed: int, failed: int, errored: int, skipped: int,
-                     changed: Iterable[str]) -> CaseRun:
+                     changed: Iterable[str],
+                     summary_failed: int | None = None,
+                     summary_errors: int | None = None) -> CaseRun:
     invalid = CaseRun(rc, clean_out, "incomplete")
     if not cases or skipped > 0 or errored > 0:
         return invalid
@@ -410,8 +421,11 @@ def _finalize_parsed(rc: int, clean_out: str, cases: set[str], *,
         script_kind = _analyze_script_errors(clean_out, changed)
         if script_kind == "incomplete":
             return invalid
-        outcome = script_kind if script_kind in ("production", "callfail") else "assertion"
-        return CaseRun(rc, clean_out, outcome, hashed)
+        if script_kind in ("production", "callfail"):
+            return CaseRun(rc, clean_out, script_kind, hashed)
+        if (summary_errors or 0) > 0 and (summary_failed or 0) == 0:
+            return invalid
+        return CaseRun(rc, clean_out, "assertion", hashed)
     return invalid
 
 
@@ -434,13 +448,14 @@ def classify_godot_output(rc: int, out: str, *, changed: Iterable[str] = (),
 
     gd = _parse_gdunit_cli(clean_out)
     if gd is not None:
-        valid, cases, passed, failed, errored, skipped = gd
+        valid, cases, passed, failed, errored, skipped, summary_failed, summary_errors = gd
         if not valid:
             return invalid
         return _finalize_parsed(
             rc, clean_out, cases,
             passed=passed, failed=failed, errored=errored, skipped=skipped,
             changed=changed,
+            summary_failed=summary_failed, summary_errors=summary_errors,
         )
 
     gut = _parse_gut_cli(clean_out)
