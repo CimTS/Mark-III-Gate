@@ -1,6 +1,6 @@
 ---
 name: mark-skeptic
-description: Independently verify a code change with Mark III (mark-skeptic) before handing work back, opening a PR, or claiming a bug fix or feature is done. Use whenever you finish editing code and tests in a git repository (Python, Node.js, Java/JUnit, or any language with a test command).
+description: Independently verify a code change with Mark III (mark-skeptic) before handing work back, opening a PR, or claiming a bug fix or feature is done. Use whenever you finish editing code and tests in a git repository (Python, Node.js, Java/JUnit, JUnit XML or TAP output from any language, or any language with a test command).
 ---
 
 # Verify your work with Mark III
@@ -33,12 +33,13 @@ mark-skeptic --base <base-ref> --head HEAD \
   --no-llm --allow-deterministic-only
 ```
 
-`--runner {auto,pytest,node,java,generic}` (default `auto`) picks `pytest` when Python tests
-changed or `--test-cmd` invokes pytest, `node` when `.test.mjs` / `.test.js` / `.test.cjs`
-files changed or `--test-cmd` starts with `node`, `java` when Java test files changed,
-`--test-cmd` invokes `gradle`/`./gradlew`/`mvn`/`./mvnw`, or Gradle/Maven build files are
-present, and `generic` for any other `--test-cmd`. Pass `--runner` explicitly in mixed
-repositories, because changed Python or Node tests win.
+`--runner {auto,pytest,node,java,junit,tap,generic}` (default `auto`) picks `pytest` when
+`--test-cmd` invokes pytest, `node` when `--test-cmd` starts with `node`, `java` when
+`--test-cmd` invokes `gradle`/`./gradlew`/`mvn`/`./mvnw`, `junit` when any other `--test-cmd`
+is combined with `--junit-dir`, and `generic` for any other `--test-cmd`. Without
+`--test-cmd`, it falls back to changed test files (Python, Node, Java) and Gradle/Maven build
+files. `tap` is never picked automatically. Pass `--runner` explicitly in mixed repositories,
+because changed Python or Node tests win when no `--test-cmd` is given.
 
 ```bash
 # Node.js: targeted tests default to the changed node test files; default gate is node --test
@@ -50,17 +51,39 @@ mark-skeptic --base <base-ref> --head HEAD --runner java \
   --test-cmd './gradlew test --rerun-tasks' --allowed-globs 'src/*' \
   --no-llm --allow-deterministic-only
 
+# JUnit XML from any build: --test-cmd plus --junit-dir (or MARK_SKEPTIC_JUNIT_DIR)
+mark-skeptic --base <base-ref> --head HEAD --runner junit --test-cmd '<test command>' \
+  --junit-dir <junit-xml-dir> --no-llm --allow-deterministic-only
+
+# TAP v13/v14 output: --runner tap is never picked automatically
+mark-skeptic --base <base-ref> --head HEAD --runner tap --test-cmd '<TAP-printing command>' \
+  --no-llm --allow-deterministic-only
+
+# Compiled or assembled code: --build-cmd runs first; a failed build is never red or a kill
+mark-skeptic --base <base-ref> --head HEAD --runner generic \
+  --build-cmd '<build command>' --test-cmd '<compiled test binary>' \
+  --allowed-globs 'src/*' 'tests/*' --no-llm --allow-deterministic-only
+
 # Any other language or runner: --test-cmd is required (generic judges only the exit status)
 mark-skeptic --base <base-ref> --head HEAD --test-cmd 'cargo test' \
   --allowed-globs 'src/*' 'tests/*' --no-llm --allow-deterministic-only
 ```
 
+Optional flags: `--build-timeout S` (default: `--test-timeout`), `--test-globs GLOB ...`
+(replaces the test-file heuristics, so a file counts as a test only if it matches) and
+`--mutant-workers N` (1..16, default 4). Test files are recognised across languages by path
+(`tests/`, `*_test.go`, `AddTest.cpp`, `MyApp.Tests/`, `test_*.gd`, ...). Tests written inside
+a production file, such as Rust `#[cfg(test)]` in `src/lib.rs`, count as production code, so
+keep them in separate test files for red-first.
+
 `--runner generic` without `--test-cmd` fails closed (`WEAK`). For generic runs, any clean
 non-zero exit on the reverted base counts as red, because the exit status does not show why
 the command failed. `--runner java` requires fresh JUnit XML reports and verified assertion
 failures (compile/setup/discovery errors and non-compiling mutants never count as red or
-kills). `--baseline-count` uses validated JUnit XML counts for `java` and a pytest-style
-`N passed` summary for other runners. See the README for details.
+kills). `--runner junit` and `--runner tap` likewise fail closed on missing, stale or
+malformed reports. `--baseline-count` uses validated JUnit XML counts for `java`/`junit`,
+executed passing TAP points for `tap`, and a pytest-style `N passed` summary otherwise
+(a `node` gate command uses its TAP pass count). See the README for details.
 
 Reports go to `.mark-skeptic/` by default; do not commit them.
 
