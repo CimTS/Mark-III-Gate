@@ -203,9 +203,13 @@ def test_propose_mutants_scales_schema_prompt_and_slices_response(fake_llm):
 
 
 def test_mutant_prompt_and_schema_exports_and_anti_equivalence_guidance():
+    assert llm.MUTANT_SCHEMA["properties"]["mutants"].get("minItems") == 1
     assert llm.MUTANT_SCHEMA["properties"]["mutants"]["maxItems"] == llm.MAX_MUTANTS
     prompt = llm.MUTANT_PROMPT
-    assert f"at most {llm.MAX_MUTANTS}; fewer is better" in prompt
+    assert f"at least 1 and at most {llm.MAX_MUTANTS}; fewer is better" in prompt
+    assert "never return an empty list" in prompt
+    assert "breaks the changed logic directly" in prompt
+    assert "no-op early returns" in prompt
     assert "NEVER pad" in prompt
     assert "comment-only" in prompt
     assert "path_join" in prompt

@@ -49,6 +49,7 @@ def mutant_schema(max_items: int = MAX_MUTANTS) -> dict:
         "properties": {
             "mutants": {
                 "type": "array",
+                "minItems": 1,
                 "maxItems": max(1, int(max_items)),
                 "items": {
                     "type": "object",
@@ -73,17 +74,19 @@ def mutant_prompt(max_items: int = MAX_MUTANTS) -> str:
     schema = mutant_schema(cap)
     return (
         f"You are a mutation tester. From this diff propose ONLY the highest-impact single-edit behavioural "
-        f"mutants of the PRODUCTION code it adds or changes (never test files): at most {cap}; fewer is better "
-        "— NEVER pad the list.\n"
+        f"mutants of the PRODUCTION code it adds or changes (never test files): at least 1 and at most {cap}; "
+        "fewer is better — NEVER pad the list, and never return an empty list when production code changed.\n"
         "Each mutant gives a repository-relative file path, an exact 'old' snippet that occurs exactly once in "
         "that file after the patch and lies on a line the patch added or changed, and a behaviour-changing 'new' "
-        "snippet. Keep the file syntactically valid.\n"
-        "The production code may be in any language (for example Python, JavaScript, TypeScript, GDScript, C#, CSS, Go or Rust); "
-        "never propose mutants of test files or lockfiles.\n"
+        "snippet that breaks the changed logic directly (for example: invert a condition, swap an operator, replace a "
+        "lookup/argument/return value with null/empty/wrong value, or revert a fixed call to the buggy call). "
+        "Keep the file syntactically valid.\n"
+        "The production code may be in any language (for example Python, JavaScript, TypeScript, GDScript, C#, CSS, "
+        "Go or Rust); never propose mutants of test files or lockfiles.\n"
         "NEVER propose semantically equivalent or unkillable mutants, including:\n"
         "- comment-only, formatting, or whitespace-only edits;\n"
-        '- equivalent path/string-joining or formatting idioms (e.g. path_join(b) vs a + "/" + b, % vs format, '
-        "trim_suffix);\n"
+        "- redundant guards, no-op early returns, or equivalent path/string-joining/formatting idioms "
+        '(e.g. path_join(b) vs a + "/" + b, % vs format, trim_suffix);\n'
         "- mutations to dead or unreachable fallback branches;\n"
         "- changes to default initializers that are unconditionally overwritten before first read.\n"
         "Answer with JSON only, matching this schema: " + json.dumps(schema) + "\n\nDIFF:\n"
