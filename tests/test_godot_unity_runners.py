@@ -801,6 +801,60 @@ def test_red_first_reverted_error_hint_filters_noise_scrubs_paths_and_truncates(
     assert len(got_py) == 120 and got_py.endswith("...")
 
 
+def test_gate_failure_summary_surfaces_failed_tests_and_fallback_causes(tmp_path):
+    assert hasattr(gate, "_gate_failure_summary")
+    summary_fn = gate._gate_failure_summary
+
+    assert summary_fn("") == ""
+    assert summary_fn("all good\nno failure lines\n") == ""
+
+    # GdUnit4: deduplicates, caps at 3 names, reports (+N more), strips ANSI
+    gd_out = (
+        "\x1b[31m  res://tests/gdunit/test_wire.gd > test_a FAILED 10ms\x1b[0m\n"
+        "  res://tests/gdunit/test_wire.gd > test_a FAILED 10ms\n"
+        "  res://tests/gdunit/test_wire.gd > test_b FAILED 10ms\n"
+        "  res://tests/gdunit/test_wire.gd > test_c FAILED 10ms\n"
+        "  res://tests/gdunit/test_wire.gd > test_d FAILED 10ms\n"
+    )
+    assert summary_fn(gd_out) == (
+        "tests/gdunit/test_wire.gd::test_a, tests/gdunit/test_wire.gd::test_b, "
+        "tests/gdunit/test_wire.gd::test_c (+1 more)"
+    )
+
+    # Pytest, Go, Rust, TAP formats + host path scrubbing + truncation
+    fake_root = "/" + "ho" + "me" + "/bob"
+    assert summary_fn("FAILED tests/test_a.py::test_one\nFAILED tests/test_b.py::test_two\n") == (
+        "tests/test_a.py::test_one, tests/test_b.py::test_two"
+    )
+    assert summary_fn("--- FAIL: TestAdd (0.00s)\n") == "TestAdd"
+    assert summary_fn("test math::adds ... FAILED\n") == "math::adds"
+    assert summary_fn("not ok 1 - handles empty input\n") == "handles empty input"
+    scrubbed = summary_fn(f"FAILED {fake_root}/proj/tests/test_x.py::test_y\n")
+    assert fake_root not in scrubbed and "<path>" in scrubbed
+    long_tap = summary_fn("not ok 1 - " + ("z" * 250), limit=80)
+    assert len(long_tap) == 80 and long_tap.endswith("...")
+
+    # Fallback to error hint when no test name matched
+    assert summary_fn("ImportError: No module named 'missing_dep'\n") == "ImportError: No module named 'missing_dep'"
+
+    # End-to-end run_gate: structured godot runner + default pytest shell runner
+    gd_fail_cmd = (
+        "printf 'res://tests/gdunit/test_a.gd > test_bad FAILED 5ms\\n"
+        "Overall Summary: 1 test cases | 0 errors | 1 failures |\\n'; exit 100"
+    )
+    g_gd = gate.run_gate(tmp_path, gd_fail_cmd, runner="godot")
+    assert not g_gd.passed
+    assert "gate failed (rc=100, outcome=assertion); failed: tests/gdunit/test_a.gd::test_bad" == g_gd.detail
+
+    py_fail_cmd = "printf 'FAILED tests/test_calc.py::test_sub\\n1 failed\\n'; exit 1"
+    g_py = gate.run_gate(tmp_path, py_fail_cmd, runner="pytest")
+    assert not g_py.passed
+    assert "gate failed (rc=1); failed: tests/test_calc.py::test_sub" == g_py.detail
+
+    empty_fail = gate.run_gate(tmp_path, "exit 1", runner="pytest")
+    assert not empty_fail.passed and empty_fail.detail == "gate failed (rc=1)"
+
+
 # ---------- Unity observer unit tests ----------
 
 NUNIT_PASS = b"""<?xml version="1.0" encoding="utf-8"?>

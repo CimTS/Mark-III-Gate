@@ -10,9 +10,59 @@ from mark_skeptic.evidence import CaseRun
 from mark_skeptic.generic_observer import run_build
 from mark_skeptic.models import GateResult
 from mark_skeptic.proc import run
+from mark_skeptic.red_first import _reverted_error_hint
 
 GATE_TIMEOUT = 900
 PASSED_RE = re.compile(r"\b(\d+) passed\b")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_HOST_PATH_RE = re.compile(r"/(?:home|Users|tmp|var/folders)/[^\s'\":,)\]]+")
+_GDUNIT_FAIL_RE = re.compile(
+    r"^\s*(?:res://)?([^\s>:]+\.gd)\s*(?:>|->)\s*([A-Za-z0-9_.\-/()]+)\s+\[?FAILED\]?\b"
+)
+_PYTEST_FAIL_RE = re.compile(r"^FAILED\s+(\S+)")
+_GO_FAIL_RE = re.compile(r"^---\s+FAIL:\s+(\S+)")
+_RUST_FAIL_RE = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+FAILED\b")
+_TAP_FAIL_RE = re.compile(r"^not ok\s+\d+\s*(?:-\s*)?(.+)$")
+_MAX_FAILED_NAMES = 3
+
+
+def _gate_failure_summary(out: str, limit: int = 180) -> str:
+    """Return up to 3 failed test names (or a sanitized error cause) from gate output."""
+    if not out:
+        return ""
+    clean = _ANSI_RE.sub("", out)
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in clean.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        name = ""
+        m = _GDUNIT_FAIL_RE.match(line)
+        if m:
+            name = f"{m.group(1)}::{m.group(2)}"
+        else:
+            for pat in (_PYTEST_FAIL_RE, _GO_FAIL_RE, _RUST_FAIL_RE, _TAP_FAIL_RE):
+                pm = pat.match(line)
+                if pm:
+                    name = " ".join(pm.group(1).split())
+                    break
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    if names:
+        extra = len(names) - _MAX_FAILED_NAMES
+        summary = ", ".join(names[:_MAX_FAILED_NAMES])
+        if extra > 0:
+            summary = f"{summary} (+{extra} more)"
+    else:
+        summary = _reverted_error_hint(clean, limit=limit)
+    if not summary:
+        return ""
+    summary = _HOST_PATH_RE.sub("<path>", summary)
+    if len(summary) > limit:
+        return summary[: limit - 3] + "..."
+    return summary
 
 
 def passed_count(output: str) -> int | None:
@@ -26,7 +76,10 @@ def _structured_result(res: CaseRun, timeout: float, baseline_count: int | None,
     if res.timed_out:
         return GateResult(True, False, 0, None, f"gate timed out after {timeout:.0f}s")
     if not res.ok:
-        return GateResult(True, False, 0, None, f"gate failed (rc={res.rc}, outcome={res.outcome})")
+        base = f"gate failed (rc={res.rc}, outcome={res.outcome})"
+        hint = _gate_failure_summary(res.out)
+        detail = f"{base}; failed: {hint}" if hint else base
+        return GateResult(True, False, 0, None, detail)
     n = len(res.cases) if count is None else count
     if baseline_count is not None:
         dropped = max(0, baseline_count - n)
@@ -98,7 +151,10 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
     if p.timed_out:
         return GateResult(True, False, 0, count, f"gate timed out after {timeout:.0f}s")
     if not p.ok:
-        return GateResult(True, False, 0, count, f"gate failed (rc={p.rc})")
+        base = f"gate failed (rc={p.rc})"
+        hint = _gate_failure_summary(p.out)
+        detail = f"{base}; failed: {hint}" if hint else base
+        return GateResult(True, False, 0, count, detail)
     if baseline_count is not None:
         if count is None:
             return GateResult(True, False, 0, None,
