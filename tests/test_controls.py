@@ -164,13 +164,21 @@ def test_surviving_mutant_is_weak(bugfix_repo, run_cli, fake_llm):
     assert "Mutants: 1/2 killed" in report
 
 
-def test_only_invalid_mutants_is_weak(bugfix_repo, run_cli, fake_llm):
-    repo, base, head = bugfix_repo
+def test_only_invalid_mutants_is_weak(make_repo, run_cli, fake_llm):
+    fixed = (
+        "def add(a, b):\n"
+        "    left = a\n"
+        "    right = b\n"
+        "    total = left + right\n"
+        "    return total\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC, "tests/__init__.py": ""},
+                                 {"calc.py": fixed, "tests/test_calc.py": GOOD_TEST})
     fake_llm.mutants = [
-        {"path": "tests/test_calc.py", "old": "== 5", "new": "== 6"},   # test file
-        {"path": "other.py", "old": "x", "new": "y"},                  # not in patch
-        {"path": "calc.py", "old": "a + b", "new": "a +"},             # syntax error
-        {"path": "calc.py", "old": "a + b", "new": "a  +  b"},         # whitespace only
+        {"path": "tests/test_calc.py", "old": "== 5", "new": "== 6"},       # test file
+        {"path": "other.py", "old": "x", "new": "y"},                      # not in patch
+        {"path": "calc.py", "old": "left + right", "new": "left +"},       # syntax error
+        {"path": "calc.py", "old": "left + right", "new": "left  +  right"},  # whitespace only
     ]
     rc, out, report = run_cli(repo, base, "--llm-url", fake_llm.url, "--llm-model", "fake", head=head)
     assert rc == 1, out

@@ -2,7 +2,7 @@
 
 A candidate is run only if it edits a production file the patch changed, its 'old' text occurs
 exactly once, its actual edits stay on patch-touched lines (insertions may border them), it is
-not whitespace-only, and (for Python files) the mutated file still parses. Survivors and errors
+not comment- or whitespace-only, and (for Python files) the mutated file still parses. Survivors and errors
 are rerun serially before they count.
 """
 from __future__ import annotations
@@ -57,9 +57,283 @@ def production_diff(work: Path, base: str, changed, runner: str = "pytest", *,
     return d.out if d.ok else None
 
 
+_HASH_COMMENT_EXTS = frozenset({
+    ".py", ".pyi", ".pyw", ".gd",
+    ".sh", ".bash", ".zsh", ".ksh", ".fish",
+    ".yml", ".yaml",
+    ".rb", ".rake", ".gemspec",
+    ".pl", ".pm", ".r", ".toml", ".ini", ".cfg", ".conf",
+    ".mk", ".cmake", ".dockerfile", ".nix", ".ex", ".exs", ".cr", ".nim", ".ps1", ".awk", ".tcl",
+})
+_HASH_COMMENT_NAMES = frozenset({
+    "makefile", "gnumakefile", "dockerfile", "containerfile",
+    "rakefile", "gemfile", "vagrantfile", "brewfile", "procfile", "justfile",
+})
+_SHELL_EXTS = frozenset({".sh", ".bash", ".zsh", ".ksh", ".fish"})
+_YAML_EXTS = frozenset({".yml", ".yaml"})
+_SLASH_COMMENT_EXTS = frozenset({
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m", ".mm",
+    ".rs", ".go",
+    ".java", ".kt", ".kts", ".scala", ".groovy", ".gradle",
+    ".cs", ".swift", ".dart", ".zig", ".php",
+    ".scss", ".less", ".glsl", ".wgsl", ".hlsl", ".gdshader",
+    ".proto", ".jsonc", ".v", ".sv", ".sol",
+})
+_SLASH_COMMENT_NAMES = frozenset({"jenkinsfile"})
+_BLOCK_ONLY_EXTS = frozenset({".css"})
+_SINGLE_QUOTE_STRING_EXTS = frozenset({
+    ".py", ".pyi", ".pyw", ".gd",
+    ".sh", ".bash", ".zsh", ".ksh", ".fish",
+    ".yml", ".yaml",
+    ".rb", ".rake", ".gemspec",
+    ".pl", ".pm", ".r", ".toml", ".nix", ".ps1", ".awk",
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
+    ".php", ".dart", ".groovy", ".gradle",
+    ".css", ".scss", ".less",
+})
+_NO_ESCAPE_SINGLE_QUOTE_EXTS = frozenset({".sh", ".bash", ".zsh", ".ksh", ".fish", ".toml"})
+_TRIPLE_DOUBLE_EXTS = frozenset({
+    ".py", ".pyi", ".pyw", ".gd", ".java", ".kt", ".kts", ".scala", ".swift", ".dart", ".groovy", ".toml",
+})
+_TRIPLE_SINGLE_EXTS = frozenset({".py", ".pyi", ".pyw", ".gd", ".dart", ".groovy", ".toml"})
+_BACKTICK_STRING_EXTS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".go"})
+_NO_ESCAPE_BACKTICK_EXTS = frozenset({".go"})
+_DOUBLED_OPS = frozenset("+-&|<>/*=:")
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _scan_rust_raw_string(text: str, i: int) -> int:
+    """If text[i:] begins a Rust raw string (r#*"..."#* / br / cr), return end index, else -1."""
+    n = len(text)
+    if i > 0 and _is_word_char(text[i - 1]):
+        return -1
+    j = i
+    if text[j] in ("b", "c") and j + 1 < n and text[j + 1] == "r":
+        j += 2
+    elif text[j] == "r":
+        j += 1
+    else:
+        return -1
+    hashes = 0
+    while j < n and text[j] == "#":
+        hashes += 1
+        j += 1
+    if j >= n or text[j] != '"':
+        return -1
+    closing = '"' + "#" * hashes
+    end = text.find(closing, j + 1)
+    return n if end == -1 else end + len(closing)
+
+
+def _scan_char_literal(text: str, i: int) -> int:
+    """If text[i:] begins a C/Rust/Go/Java-style char literal ('a', '\\n', '\\''), return end index, else -1."""
+    n = len(text)
+    if i + 2 < n and text[i + 1] not in ("\\", "'", "\n") and text[i + 2] == "'":
+        return i + 3
+    if i + 1 < n and text[i + 1] == "\\":
+        j = i + 2
+        if j < n and text[j] != "\n":
+            j += 1
+        while j < n and j - i <= 12 and text[j] not in ("'", "\n"):
+            j += 1
+        if j < n and text[j] == "'":
+            return j + 1
+    return -1
+
+
+def _normalize_code(text: str, path: str = "") -> str:
+    """Strip comments and non-semantic whitespace while preserving string literals verbatim."""
+    p = PurePosixPath(path)
+    ext = p.suffix.lower()
+    name = p.name.lower()
+    hash_comment = ext in _HASH_COMMENT_EXTS or name in _HASH_COMMENT_NAMES
+    slash_comment = ext in _SLASH_COMMENT_EXTS or name in _SLASH_COMMENT_NAMES
+    block_comment = slash_comment or ext in _BLOCK_ONLY_EXTS
+    single_quote_string = ext in _SINGLE_QUOTE_STRING_EXTS
+    triple_double = ext in _TRIPLE_DOUBLE_EXTS
+    triple_single = ext in _TRIPLE_SINGLE_EXTS
+    backtick_string = ext in _BACKTICK_STRING_EXTS
+    no_escape_backtick = ext in _NO_ESCAPE_BACKTICK_EXTS
+    no_escape_single = ext in _NO_ESCAPE_SINGLE_QUOTE_EXTS
+
+    out: list[str] = []
+    last_char = ""
+    pending_ws = False
+
+    def emit(segment: str) -> None:
+        nonlocal last_char, pending_ws
+        if not segment:
+            return
+        if pending_ws and last_char:
+            first = segment[0]
+            if (_is_word_char(last_char) and _is_word_char(first)) or (
+                last_char == first and last_char in _DOUBLED_OPS
+            ):
+                out.append(" ")
+        out.append(segment)
+        last_char = segment[-1]
+        pending_ws = False
+
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            pending_ws = True
+            i += 1
+            continue
+        if ext == ".rs" and ch in ("r", "b", "c"):
+            end = _scan_rust_raw_string(text, i)
+            if end != -1:
+                emit(text[i:end])
+                i = end
+                continue
+        if ext == ".cs" and text[i:i + 2] == '@"':
+            j = i + 2
+            while j < n:
+                if text[j] == '"':
+                    if j + 1 < n and text[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            emit(text[i:j])
+            i = j
+            continue
+        if triple_double and text[i:i + 3] == '"""':
+            j = i + 3
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j:j + 3] == '"""':
+                    j += 3
+                    break
+                j += 1
+            emit(text[i:j])
+            i = j
+            continue
+        if triple_single and text[i:i + 3] == "'''":
+            j = i + 3
+            while j < n:
+                if ext != ".toml" and text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j:j + 3] == "'''":
+                    j += 3
+                    break
+                j += 1
+            emit(text[i:j])
+            i = j
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            emit(text[i:j])
+            i = j
+            continue
+        if ch == "'":
+            if single_quote_string:
+                j = i + 1
+                while j < n:
+                    if ext in _YAML_EXTS:
+                        if text[j] == "'":
+                            if j + 1 < n and text[j + 1] == "'":
+                                j += 2
+                                continue
+                            j += 1
+                            break
+                    elif no_escape_single:
+                        if text[j] == "'":
+                            j += 1
+                            break
+                    else:
+                        if text[j] == "\\" and j + 1 < n:
+                            j += 2
+                            continue
+                        if text[j] == "'":
+                            j += 1
+                            break
+                    j += 1
+                emit(text[i:j])
+                i = j
+                continue
+            end = _scan_char_literal(text, i)
+            if end != -1:
+                emit(text[i:end])
+                i = end
+                continue
+        if backtick_string and ch == "`":
+            j = i + 1
+            while j < n:
+                if not no_escape_backtick and text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == "`":
+                    j += 1
+                    break
+                j += 1
+            emit(text[i:j])
+            i = j
+            continue
+        if slash_comment and text[i:i + 2] == "//":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            pending_ws = True
+            continue
+        if block_comment and text[i:i + 2] == "/*":
+            if ext == ".rs":
+                depth = 1
+                j = i + 2
+                while j < n and depth > 0:
+                    if text[j:j + 2] == "/*":
+                        depth += 1
+                        j += 2
+                    elif text[j:j + 2] == "*/":
+                        depth -= 1
+                        j += 2
+                    else:
+                        j += 1
+                i = j
+            else:
+                end = text.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+            pending_ws = True
+            continue
+        if ch == "#" and (hash_comment or (ext == ".php" and text[i:i + 2] != "#[")):
+            if ext in _YAML_EXTS:
+                is_comment = i == 0 or text[i - 1].isspace()
+            elif ext in _SHELL_EXTS:
+                is_comment = i == 0 or text[i - 1].isspace() or text[i - 1] in ";|&()"
+            else:
+                is_comment = True
+            if is_comment:
+                nl = text.find("\n", i + 1)
+                i = n if nl == -1 else nl + 1
+                pending_ws = True
+                continue
+        emit(ch)
+        i += 1
+    return "".join(out)
+
+
 def is_trivial(spec: MutantSpec) -> bool:
-    """Whitespace-only edits cannot change behaviour."""
-    return re.sub(r"\s+", "", spec.old) == re.sub(r"\s+", "", spec.new)
+    """Comment-only or whitespace-only edits cannot change behaviour."""
+    if spec.old == spec.new:
+        return True
+    return _normalize_code(spec.old, spec.path) == _normalize_code(spec.new, spec.path)
 
 
 def touched_lines(work: Path, base: str, path: str) -> frozenset[int]:
@@ -165,14 +439,16 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
              timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
              build_timeout: float | None = None, junit_dir: str | None = None) -> MutantResult:
     copy = scratch / f"slot-{slot}"
+    slot_tmp = scratch / f"slot-{slot}-tmp"
     try:
         shutil.rmtree(copy, ignore_errors=True)
+        shutil.rmtree(slot_tmp, ignore_errors=True)
         shutil.copytree(work, copy, ignore=_COPY_IGNORE)
-        (copy / ".tmp").mkdir()
+        slot_tmp.mkdir()
         target = copy / spec.path
         mutated = target.read_bytes().decode("utf-8").replace(spec.old, spec.new, 1)
         target.write_bytes(mutated.encode("utf-8"))
-        proc = run_tests(copy, test_cmd, {**os.environ, "TMPDIR": str(copy / ".tmp")},
+        proc = run_tests(copy, test_cmd, {**os.environ, "TMPDIR": str(slot_tmp)},
                          changed=(spec.path,), timeout=timeout, runner=runner,
                          build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
         if proc.ok:
@@ -193,6 +469,7 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
         return MutantResult(spec, "error", f"{type(exc).__name__}")
     finally:
         shutil.rmtree(copy, ignore_errors=True)
+        shutil.rmtree(slot_tmp, ignore_errors=True)
 
 
 def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: str, *,
@@ -230,6 +507,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
         return tuple(r for r in results if r is not None)
     scratch.mkdir(parents=True, exist_ok=True)
     control = scratch / "unmodified"
+    control_tmp = scratch / "unmodified-tmp"
     lock = Lock()
     cases = None
 
@@ -239,14 +517,17 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
         with lock:
             if cases is None:
                 try:
+                    shutil.rmtree(control, ignore_errors=True)
+                    shutil.rmtree(control_tmp, ignore_errors=True)
                     shutil.copytree(work, control, ignore=_COPY_IGNORE)
-                    (control / ".tmp").mkdir()
-                    run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control / ".tmp")},
+                    control_tmp.mkdir()
+                    run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control_tmp)},
                                     timeout=timeout, runner=runner, build_cmd=build_cmd,
                                     build_timeout=build_timeout, junit_dir=junit_dir)
                     cases = run.cases if run.ok else frozenset()
                 finally:
                     shutil.rmtree(control, ignore_errors=True)
+                    shutil.rmtree(control_tmp, ignore_errors=True)
             return cases
 
     workers = max(1, min(MAX_WORKERS_LIMIT, int(mutant_workers)))

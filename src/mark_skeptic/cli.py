@@ -317,7 +317,8 @@ def pipeline(args, root: Path) -> Evidence:
             if not test_cmd:
                 raise llm.LlmError("no targeted tests to run mutants against", "llm_config")
             specs = llm.propose_mutants(diff, args.llm_url, args.llm_model or "", api=args.llm_api,
-                                        timeout=args.llm_timeout)
+                                        timeout=args.llm_timeout, max_mutants=args.max_mutants,
+                                        runner=runner, test_globs=test_globs)
             found = mutants.run_mutants(specs, ident.changed, work, root / "mutants", test_cmd, ident.base,
                                         max_mutants=args.max_mutants, timeout=args.test_timeout,
                                         runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,

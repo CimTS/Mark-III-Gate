@@ -60,7 +60,9 @@ def prompts(fake_llm) -> list[str]:
 
 
 def diff_of(prompt: str) -> str:
-    return prompt[len(llm.MUTANT_PROMPT):]
+    _, sep, diff = prompt.partition("\n\nDIFF:\n")
+    assert sep
+    return diff
 
 
 # ---------- prompt stability ----------
