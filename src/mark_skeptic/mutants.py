@@ -18,12 +18,11 @@ from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 from threading import Lock
 
-from mark_skeptic.models import MutantResult, MutantSpec
+from mark_skeptic.models import MAX_MUTANTS, MutantResult, MutantSpec
 from mark_skeptic.proc import git
 from mark_skeptic.red_first import TEST_TIMEOUT, run_tests
 from mark_skeptic.scope import is_lockfile, is_test_file
 
-MAX_MUTANTS = 12
 MAX_WORKERS = 4
 MAX_WORKERS_LIMIT = 16
 MAX_SNIPPET = 4000

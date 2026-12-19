@@ -118,7 +118,7 @@ def _is_under_any(path: Path, roots: Sequence[Path]) -> bool:
 
 def _safe_floor_ns(target_dir: Path, fallback_work: Path) -> int:
     probe = target_dir
-    for _ in range(8):
+    while True:
         if probe.is_dir():
             try:
                 return junit_observer.mtime_floor_ns(probe)

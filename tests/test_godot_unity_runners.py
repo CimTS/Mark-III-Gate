@@ -843,7 +843,7 @@ PY
     if with_wrapper:
         base["tools/unity-test.sh"] = wrapper_body
     head = {
-        "Assets/Scripts/Player.cs": "namespace Game {\n  public class Player {\n    public int Add(int a, int b) {\n      return a + b;\n    }\n  }\n}\n",
+        "Assets/Scripts/Player.cs": "namespace Game {\n  public class Player {\n    public int Add(int a, int b) {\n      int _ = a;\n      return a + b;\n    }\n  }\n}\n",
         "Assets/Tests/EditMode/PlayerTests.cs": "namespace Game.Tests { public class PlayerTests {} }\n",
     }
     return make_repo(base, head)

@@ -152,6 +152,27 @@ def _matches_changed_prod(loc: str, changed: Iterable[str]) -> bool:
     return False
 
 
+def _is_script_error_boundary(line: str) -> bool:
+    stripped = line.strip()
+    return bool(
+        not stripped
+        or _SCRIPT_ERROR_RE.search(line)
+        or _GDUNIT_INLINE_RE.match(line)
+        or _GDUNIT_SUITE_HDR_RE.match(line)
+        or _GDUNIT_TREE_RE.match(line)
+        or _GDUNIT_INDENTED_RE.match(line)
+        or _GDUNIT_SUMMARY_RE.search(line)
+        or _GUT_SUITE_RE.match(line)
+        or _GUT_TEST_RE.match(line)
+        or _GUT_STATUS_RE.match(line)
+        or _GUT_TOTAL_TESTS_RE.match(line)
+        or _GUT_PASSING_RE.match(line)
+        or _GUT_FAILING_RE.match(line)
+        or _GUT_PENDING_RE.match(line)
+        or stripped in ("Totals", "Totals:")
+    )
+
+
 def _analyze_script_errors(clean_out: str, changed: Iterable[str]) -> str:
     """Inspect runtime SCRIPT ERROR blocks on failed runs.
 
@@ -170,7 +191,9 @@ def _analyze_script_errors(clean_out: str, changed: Iterable[str]) -> str:
             continue
         msg = m.group(1).strip()
         loc = ""
-        for probe in lines[idx + 1: idx + 4]:
+        for probe in lines[idx + 1 :]:
+            if _is_script_error_boundary(probe):
+                break
             am = _AT_LOC_RE.search(probe)
             if am:
                 loc = am.group(1).strip()

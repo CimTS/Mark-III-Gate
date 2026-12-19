@@ -160,7 +160,7 @@ def test_count_changed_prod_lines_respects_runner_and_test_globs():
 @pytest.mark.parametrize("n_lines,max_mutants,expected", [
     (0, 12, 12),
     (0, 7, 7),
-    (1, 12, 2),
+    (1, 12, 1),
     (2, 12, 2),
     (4, 12, 4),
     (9, 12, 9),
@@ -173,6 +173,22 @@ def test_effective_max_mutants_scaling(n_lines, max_mutants, expected):
     assert hasattr(llm, "effective_max_mutants")
     diff = _py_diff("src/app.py", [f"x_{i} = {i}" for i in range(n_lines)]) if n_lines else "DIFF"
     assert llm.effective_max_mutants(diff, max_mutants=max_mutants) == expected
+
+
+def test_effective_max_mutants_unified_zero_prod_lines_caps_at_one():
+    assert hasattr(llm, "effective_max_mutants")
+    comment_only = _py_diff("src/app.py", ["# comment only"])
+    deletion_only = (
+        "diff --git a/src/app.py b/src/app.py\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1,2 +1,1 @@\n"
+        " def f():\n"
+        "-    return 1\n"
+    )
+    assert llm.effective_max_mutants(comment_only, max_mutants=12) == 1
+    assert llm.effective_max_mutants(deletion_only, max_mutants=12) == 1
+    assert llm.effective_max_mutants("DIFF", max_mutants=12) == 12
 
 
 def test_propose_mutants_scales_schema_prompt_and_slices_response(fake_llm):
@@ -189,8 +205,8 @@ def test_propose_mutants_scales_schema_prompt_and_slices_response(fake_llm):
 
     diff1 = _py_diff("src/app.py", ["x_0 = 0"])
     specs1 = llm.propose_mutants(diff1, fake_llm.url, "m1")
-    assert len(specs1) == 2
-    assert fake_llm.requests[-1][1]["format"]["properties"]["mutants"]["maxItems"] == 2
+    assert len(specs1) == 1
+    assert fake_llm.requests[-1][1]["format"]["properties"]["mutants"]["maxItems"] == 1
 
     diff15 = _py_diff("src/app.py", [f"x_{i} = {i}" for i in range(15)])
     specs15 = llm.propose_mutants(diff15, fake_llm.url, "m1")
@@ -332,10 +348,12 @@ def test_is_trivial_never_misclassifies_real_code_or_string_literals(path, old, 
     assert mutants.is_trivial(MutantSpec("m1", path, old, new)) is False
 
 
-def test_comment_only_mutant_is_skipped_as_trivial_end_to_end(bugfix_repo, run_cli, fake_llm):
-    repo, base, head = bugfix_repo
+def test_comment_only_mutant_is_skipped_as_trivial_end_to_end(make_repo, run_cli, fake_llm):
+    fixed = "def add(a, b):\n    total = a + b\n    return total\n"
+    repo, base, head = make_repo({"calc.py": BASE_CALC, "tests/__init__.py": ""},
+                                 {"calc.py": fixed, "tests/test_calc.py": GOOD_TEST})
     fake_llm.mutants = [
-        {"path": "calc.py", "old": "return a + b", "new": "return a + b  # dummy"},
+        {"path": "calc.py", "old": "return total", "new": "return total  # dummy"},
         {"path": "calc.py", "old": "a + b", "new": "a * b"},
     ]
     rc, out, report = run_cli(repo, base, "--llm-url", fake_llm.url, "--llm-model", "fake", head=head)

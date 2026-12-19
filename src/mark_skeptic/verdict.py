@@ -14,6 +14,76 @@ def one_line(text: str) -> str:
     return " ".join(str(text).split())
 
 
+def _window(s: str, delta_start: int, delta_end: int, width: int) -> str:
+    """Extract a <= width window of s centered on [delta_start, delta_end), with '...' where clipped."""
+    if len(s) <= width:
+        return s
+    if width <= 6:
+        return s[:width] if width <= 3 else s[: width - 3] + "..."
+    delta_len = max(0, delta_end - delta_start)
+    inner_both = width - 6
+    inner_one = width - 3
+    if delta_len <= inner_both:
+        start = delta_start - (inner_both - delta_len) // 2
+        end = start + inner_both
+    else:
+        lead = min(8, inner_both // 4)
+        start = delta_start - lead
+        end = start + inner_both
+    if start <= 3:
+        return s[:inner_one] + "..."
+    if end >= len(s) - 3:
+        return "..." + s[len(s) - inner_one :]
+    return "..." + s[start:end] + "..."
+
+
+def diff_snip(old: str, new: str, width: int = 60) -> tuple[str, str]:
+    """Return normalized (old, new) snippets of <= width chars centered around their actual delta."""
+    s_old = one_line(old)
+    s_new = one_line(new)
+    w = max(0, int(width))
+    if len(s_old) <= w and len(s_new) <= w:
+        return s_old, s_new
+    if s_old == s_new:
+        clipped = _window(s_old, 0, 0, w)
+        return clipped, clipped
+    min_len = min(len(s_old), len(s_new))
+    prefix = 0
+    while prefix < min_len and s_old[prefix] == s_new[prefix]:
+        prefix += 1
+    max_suffix = min_len - prefix
+    suffix = 0
+    while suffix < max_suffix and s_old[len(s_old) - 1 - suffix] == s_new[len(s_new) - 1 - suffix]:
+        suffix += 1
+    old_end = len(s_old) - suffix
+    new_end = len(s_new) - suffix
+    return _window(s_old, prefix, old_end, w), _window(s_new, prefix, new_end, w)
+
+
+def delta_summary(old: str, new: str, width: int = 80) -> str:
+    """Return a compact delta-centered 'old -> new' summary bounded to width characters."""
+    sep = " -> "
+    s_old = one_line(old)
+    s_new = one_line(new)
+    w = max(1, int(width))
+    if len(s_old) + len(sep) + len(s_new) <= w:
+        return f"{s_old}{sep}{s_new}"
+    avail = max(2, w - len(sep))
+    half = avail // 2
+    if len(s_old) <= half:
+        old_w = len(s_old)
+        new_w = avail - old_w
+    elif len(s_new) <= half:
+        new_w = len(s_new)
+        old_w = avail - new_w
+    else:
+        old_w = half
+        new_w = avail - old_w
+    old_s, _ = diff_snip(s_old, s_new, width=old_w)
+    _, new_s = diff_snip(s_old, s_new, width=new_w)
+    return f"{old_s}{sep}{new_s}"
+
+
 def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     """Return (label, reasons, notes)."""
     if ev.error:
@@ -65,8 +135,11 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
         if not red.green:
             weak.append(one_line(red.detail) or "targeted tests do not pass on the patched tree")
     if llm.requested and not llm.error and not llm.skipped:
-        weak += [f"mutant {m.spec.id} {m.status} ({m.spec.path}): {one_line(m.detail or m.spec.new)[:80]}"
-                 for m in ev.mutants if m.status in ("survived", "error")]
+        weak += [
+            f"mutant {m.spec.id} {m.status} ({m.spec.path}): "
+            f"{one_line(m.detail)[:80] if m.detail else delta_summary(m.spec.old, m.spec.new, width=80)}"
+            for m in ev.mutants if m.status in ("survived", "error")
+        ]
         if not any(m.status in RAN for m in ev.mutants):
             if allow:
                 notes.append("no admissible mutant was proposed; deterministic-only accepted")

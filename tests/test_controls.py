@@ -154,8 +154,10 @@ def test_mutant_context_cannot_earn_credit_for_unrelated_change(make_repo, run_c
         assert "Mutants: 0/0 killed" in report
 
 
-def test_surviving_mutant_is_weak(bugfix_repo, run_cli, fake_llm):
-    repo, base, head = bugfix_repo
+def test_surviving_mutant_is_weak(make_repo, run_cli, fake_llm):
+    fixed = "def add(a, b):\n    total = a + b\n    return total\n"
+    repo, base, head = make_repo({"calc.py": BASE_CALC, "tests/__init__.py": ""},
+                                 {"calc.py": fixed, "tests/test_calc.py": GOOD_TEST})
     fake_llm.mutants = [{"path": "calc.py", "old": "a + b", "new": "b + a"},
                         {"path": "calc.py", "old": "a + b", "new": "a * b"}]
     rc, out, report = run_cli(repo, base, "--llm-url", fake_llm.url, "--llm-model", "fake", head=head)

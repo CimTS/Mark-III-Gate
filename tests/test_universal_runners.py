@@ -713,7 +713,7 @@ def test_mutant_workers_bounds_and_end_to_end(make_repo, run_cli, fake_llm):
 
     repo, base_sha, head_sha = make_repo(
         {"calc.sh": "add() {\n  echo $(( $1 - $2 ))\n}\n"},
-        {"calc.sh": "add() {\n  echo $(( $1 + $2 ))\n}\n",
+        {"calc.sh": "add() {\n  res=$(( $1 + $2 ))\n  echo \"$res\"\n}\n",
          "tests/run.sh": '. ./calc.sh\n[ "$(add 2 3)" = "5" ] || exit 1\n[ "$(add -1 4)" = "3" ] || exit 1\n'},
     )
     fake_llm.mutants = [

@@ -18,15 +18,16 @@ from collections.abc import Sequence
 from pathlib import PurePosixPath
 
 from mark_skeptic import scope
-from mark_skeptic.models import MutantSpec
+from mark_skeptic.models import MAX_MUTANTS, MutantSpec
 
 LLM_TIMEOUT = 300
 LLM_TRANSPORT_RETRIES = 1
 LLM_RETRY_BACKOFF = 1.0
 _TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_DIFF_CHARS = 60000
-MAX_MUTANTS = 12
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 API_KEY_ENV = "MARK_SKEPTIC_LLM_API_KEY"
+NUM_CTX_ENV = "MARK_SKEPTIC_LLM_NUM_CTX"
 APIS = ("auto", "ollama", "openai")
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
@@ -243,6 +244,10 @@ def count_changed_prod_lines(
     return total
 
 
+def _has_unified_hunks(diff: str) -> bool:
+    return any(_HUNK_HEADER_RE.match(line) for line in diff.splitlines())
+
+
 def effective_max_mutants(
     diff: str,
     max_mutants: int = MAX_MUTANTS,
@@ -250,12 +255,147 @@ def effective_max_mutants(
     runner: str = "auto",
     test_globs: Sequence[str] = (),
 ) -> int:
-    """Scale the mutant cap naturally to changed production lines; fall back to max_mutants if 0."""
+    """Scale the mutant cap naturally to changed production lines."""
     ceiling = max(1, int(max_mutants))
-    prod_lines = count_changed_prod_lines(diff, runner=runner, test_globs=test_globs)
-    if not prod_lines:
+    if not _has_unified_hunks(diff):
         return ceiling
-    return max(1, min(ceiling, max(2, prod_lines)))
+    prod_lines = count_changed_prod_lines(diff, runner=runner, test_globs=test_globs)
+    if prod_lines <= 0:
+        return min(ceiling, 1)
+    return max(1, min(ceiling, prod_lines))
+
+
+def _trim_on_newline(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit)
+    if cut != -1:
+        return text[: cut + 1]
+    return text[:limit]
+
+
+def _split_file_sections(diff: str) -> list[str]:
+    lines = diff.splitlines(keepends=True)
+    if not lines:
+        return []
+    has_git_hdr = any(line.startswith("diff --git ") for line in lines)
+    sections: list[str] = []
+    cur: list[str] = []
+    in_hunk = False
+    for idx, line in enumerate(lines):
+        if has_git_hdr:
+            is_boundary = line.startswith("diff --git ")
+        else:
+            is_boundary = (
+                line.startswith("--- ")
+                and idx + 1 < len(lines)
+                and lines[idx + 1].startswith("+++ ")
+                and (not in_hunk or idx + 2 >= len(lines) or _HUNK_HEADER_RE.match(lines[idx + 2]) is not None)
+            )
+        if is_boundary and cur:
+            sections.append("".join(cur))
+            cur = [line]
+            in_hunk = False
+            continue
+        cur.append(line)
+        if _HUNK_HEADER_RE.match(line):
+            in_hunk = True
+    if cur:
+        sections.append("".join(cur))
+    return sections
+
+
+def _split_oversized_file(section: str, limit: int) -> list[str]:
+    if len(section) <= limit:
+        return [section]
+    lines = section.splitlines(keepends=True)
+    hunk_starts = [i for i, line in enumerate(lines) if _HUNK_HEADER_RE.match(line)]
+    if not hunk_starts:
+        return [_trim_on_newline(section, limit)]
+    header = "".join(lines[: hunk_starts[0]])
+    hunks = [
+        "".join(lines[s:e])
+        for s, e in zip(hunk_starts, [*hunk_starts[1:], len(lines)])
+    ]
+    out: list[str] = []
+    cur = header
+    has_hunk = False
+    for hunk in hunks:
+        if has_hunk and len(cur) + len(hunk) <= limit:
+            cur += hunk
+            continue
+        if has_hunk:
+            out.append(cur)
+            cur = header
+            has_hunk = False
+        candidate = header + hunk
+        if len(candidate) <= limit:
+            cur = candidate
+            has_hunk = True
+        else:
+            out.append(_trim_on_newline(candidate, limit))
+    if has_hunk:
+        out.append(cur)
+    return out
+
+
+def _split_diff_chunks(diff: str, max_chars: int = MAX_DIFF_CHARS) -> list[str]:
+    """Split a diff into <= max_chars chunks along whole-file and hunk boundaries."""
+    limit = max(1, int(max_chars))
+    if len(diff) <= limit:
+        return [diff]
+    units: list[str] = []
+    for section in _split_file_sections(diff):
+        units.extend(_split_oversized_file(section, limit))
+    chunks: list[str] = []
+    cur = ""
+    for unit in units:
+        if not cur:
+            cur = unit
+            continue
+        joiner = "" if cur.endswith("\n") else "\n"
+        if len(cur) + len(joiner) + len(unit) <= limit:
+            cur = cur + joiner + unit
+        else:
+            chunks.append(cur)
+            cur = unit
+    if cur:
+        chunks.append(cur)
+    return chunks or [_trim_on_newline(diff, limit)]
+
+
+def _allocate_chunk_caps(weights: Sequence[int], total_cap: int) -> list[int]:
+    """Distribute total_cap across chunks proportionally to weights, guaranteeing >=1 for active chunks."""
+    n = len(weights)
+    if n == 0 or total_cap <= 0:
+        return [0] * n
+    alloc = [0] * n
+    active = [i for i, w in enumerate(weights) if w > 0]
+    eff_weights = list(weights)
+    if not active:
+        active = list(range(n))
+        eff_weights = [1] * n
+    if len(active) >= total_cap:
+        chosen = sorted(active, key=lambda i: (-eff_weights[i], i))[:total_cap]
+        for i in chosen:
+            alloc[i] = 1
+        return alloc
+    for i in active:
+        alloc[i] = 1
+    remaining = total_cap - len(active)
+    if remaining <= 0:
+        return alloc
+    total_w = sum(eff_weights[i] for i in active)
+    remainders: list[tuple[int, int, int]] = []
+    for i in active:
+        q, r = divmod(remaining * eff_weights[i], total_w)
+        alloc[i] += q
+        remainders.append((-r, -eff_weights[i], i))
+    leftover = total_cap - sum(alloc)
+    remainders.sort()
+    for _, _, i in remainders[:leftover]:
+        alloc[i] += 1
+    return alloc
 
 
 class LlmError(RuntimeError):
@@ -334,10 +474,20 @@ def _content_json(content: str) -> dict:
     return data
 
 
+def _read_bounded(resp, limit: int = MAX_RESPONSE_BYTES) -> bytes | str:
+    try:
+        raw = resp.read(limit + 1)
+    except TypeError:
+        raw = resp.read()
+    if len(raw) > limit:
+        raise LlmError("oversized LLM response", "llm_invalid")
+    return raw
+
+
 def chat(prompt: str, schema: dict, url: str, model: str, *, api: str = "auto",
          timeout: float = LLM_TIMEOUT, api_key: str | None = None, opener=None,
          retries: int = LLM_TRANSPORT_RETRIES, retry_backoff: float = LLM_RETRY_BACKOFF,
-         _sleep=time.sleep) -> dict:
+         num_ctx: int | None = None, _sleep=time.sleep) -> dict:
     """One deterministic (temperature 0, seed 0) JSON completion."""
     if not model:
         raise LlmError("an LLM model name is required", "llm_config")
@@ -345,8 +495,11 @@ def chat(prompt: str, schema: dict, url: str, model: str, *, api: str = "auto",
     target = endpoint(url, kind)
     messages = [{"role": "user", "content": prompt}]
     if kind == "ollama":
+        options = {"temperature": 0, "seed": 0}
+        if num_ctx is not None and int(num_ctx) > 0:
+            options["num_ctx"] = int(num_ctx)
         payload = {"model": model, "stream": False, "think": False, "format": schema,
-                   "options": {"temperature": 0, "seed": 0}, "messages": messages}
+                   "options": options, "messages": messages}
     else:
         payload = {"model": model, "stream": False, "temperature": 0, "seed": 0, "messages": messages,
                    "response_format": {"type": "json_object"}}
@@ -360,7 +513,8 @@ def chat(prompt: str, schema: dict, url: str, model: str, *, api: str = "auto",
         req = urllib.request.Request(target, data=json.dumps(payload).encode(), headers=headers, method="POST")
         try:
             with open_fn(req, timeout=timeout) as resp:
-                frame = json.loads(resp.read(), object_pairs_hook=_unique)
+                raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
+                frame = json.loads(raw, object_pairs_hook=_unique)
             if kind == "ollama":
                 content = frame["message"]["content"]
             else:
@@ -368,6 +522,8 @@ def chat(prompt: str, schema: dict, url: str, model: str, *, api: str = "auto",
             if not isinstance(content, str):
                 raise TypeError("content is not a string")
             return _content_json(content)
+        except LlmError:
+            raise
         except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             if attempt < max_retries and _is_transient_transport_error(exc):
                 if retry_backoff > 0:
@@ -388,18 +544,46 @@ def propose_mutants(
     max_mutants: int = MAX_MUTANTS,
     runner: str = "auto",
     test_globs: Sequence[str] = (),
+    num_ctx: int | None = None,
     **kwargs,
 ) -> tuple[MutantSpec, ...]:
-    bounded = diff[:MAX_DIFF_CHARS]
-    cap = effective_max_mutants(bounded, max_mutants=max_mutants, runner=runner, test_globs=test_globs)
-    schema = mutant_schema(cap)
-    prompt = mutant_prompt(cap)
-    data = chat(prompt + bounded, schema, url, model, **kwargs)
-    items = data.get("mutants")
-    if not isinstance(items, list):
-        raise LlmError("mutant reply outside schema", "llm_invalid")
-    specs = []
-    for m in items[:cap]:
-        if isinstance(m, dict) and all(isinstance(m.get(k), str) for k in ("path", "old", "new")):
-            specs.append(MutantSpec(f"m{len(specs) + 1}", m["path"], m["old"], m["new"]))
+    cap = effective_max_mutants(diff, max_mutants=max_mutants, runner=runner, test_globs=test_globs)
+    chunks = _split_diff_chunks(diff, MAX_DIFF_CHARS)
+    if len(chunks) == 1:
+        schema = mutant_schema(cap)
+        prompt = mutant_prompt(cap)
+        data = chat(prompt + chunks[0], schema, url, model, num_ctx=num_ctx, **kwargs)
+        items = data.get("mutants")
+        if not isinstance(items, list):
+            raise LlmError("mutant reply outside schema", "llm_invalid")
+        specs = []
+        for m in items[:cap]:
+            if isinstance(m, dict) and all(isinstance(m.get(k), str) for k in ("path", "old", "new")):
+                specs.append(MutantSpec(f"m{len(specs) + 1}", m["path"], m["old"], m["new"]))
+        return tuple(specs)
+
+    weights = [count_changed_prod_lines(chunk, runner=runner, test_globs=test_globs) for chunk in chunks]
+    sub_caps = _allocate_chunk_caps(weights, cap)
+    specs: list[MutantSpec] = []
+    seen: set[tuple[str, str, str]] = set()
+    for chunk, sub_cap in zip(chunks, sub_caps):
+        if sub_cap <= 0 or len(specs) >= cap:
+            continue
+        schema = mutant_schema(sub_cap)
+        prompt = mutant_prompt(sub_cap)
+        data = chat(prompt + chunk, schema, url, model, num_ctx=num_ctx, **kwargs)
+        items = data.get("mutants")
+        if not isinstance(items, list):
+            raise LlmError("mutant reply outside schema", "llm_invalid")
+        added = 0
+        for m in items:
+            if added >= sub_cap or len(specs) >= cap:
+                break
+            if isinstance(m, dict) and all(isinstance(m.get(k), str) for k in ("path", "old", "new")):
+                key = (m["path"], m["old"], m["new"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                specs.append(MutantSpec(f"m{len(specs) + 1}", m["path"], m["old"], m["new"]))
+                added += 1
     return tuple(specs)

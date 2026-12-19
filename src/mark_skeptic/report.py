@@ -10,14 +10,9 @@ from pathlib import Path
 
 from mark_skeptic import DISPLAY_NAME, __version__
 from mark_skeptic.models import Report
-from mark_skeptic.verdict import one_line
+from mark_skeptic.verdict import diff_snip, one_line
 
 NO_SHA = "unknown"
-
-
-def _snip(text: str, n: int = 60) -> str:
-    s = one_line(text)
-    return s if len(s) <= n else s[: n - 3] + "..."
 
 
 def render(report: Report) -> str:
@@ -71,8 +66,9 @@ def render(report: Report) -> str:
                      f"{counts['invalid']} invalid, {counts['trivial']} trivial)")
         for m in ev.mutants:
             extra = f" [{one_line(m.detail)}]" if m.detail else ""
+            old_s, new_s = diff_snip(m.spec.old, m.spec.new, width=60)
             lines.append(f"- {m.spec.id} {m.status} {one_line(m.spec.path)}: "
-                         f"{_snip(m.spec.old)!r} -> {_snip(m.spec.new)!r}{extra}")
+                         f"{old_s!r} -> {new_s!r}{extra}")
     return "\n".join(lines) + "\n"
 
 

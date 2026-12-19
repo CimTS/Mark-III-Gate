@@ -116,6 +116,9 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--llm-api", choices=llm.APIS, default=env("MARK_SKEPTIC_LLM_API", "auto"),
                    help="auto: '/v1' in the URL path means OpenAI-compatible, otherwise Ollama")
     m.add_argument("--llm-timeout", type=float, default=llm.LLM_TIMEOUT, metavar="S")
+    raw_num_ctx = (env(llm.NUM_CTX_ENV) or "").strip()
+    m.add_argument("--llm-num-ctx", type=int, default=raw_num_ctx or None, metavar="N",
+                   help=f"Ollama context window size (options.num_ctx; env fallback: {llm.NUM_CTX_ENV})")
     m.add_argument("--max-mutants", type=int, default=mutants.MAX_MUTANTS, metavar="N")
     m.add_argument("--mutant-workers", type=_mutant_workers, default=mutants.MAX_WORKERS, metavar="N",
                    help=f"parallel mutant workers, 1..{mutants.MAX_WORKERS_LIMIT} (default: {mutants.MAX_WORKERS})")
@@ -496,7 +499,8 @@ def pipeline(args, root: Path) -> Evidence:
                 raise llm.LlmError("no targeted tests to run mutants against", "llm_config")
             specs = llm.propose_mutants(diff, args.llm_url, args.llm_model or "", api=args.llm_api,
                                         timeout=args.llm_timeout, max_mutants=args.max_mutants,
-                                        runner=runner, test_globs=test_globs)
+                                        runner=runner, test_globs=test_globs,
+                                        num_ctx=getattr(args, "llm_num_ctx", None))
             found = mutants.run_mutants(specs, ident.changed, work, root / "mutants", test_cmd, ident.base,
                                         max_mutants=args.max_mutants, timeout=args.test_timeout,
                                         runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,

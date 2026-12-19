@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 LABELS = ("REAL", "WEAK", "SUSPICIOUS", "ERROR")
 EXIT_CODES = {"REAL": 0, "WEAK": 1, "SUSPICIOUS": 2, "ERROR": 3}
+MAX_MUTANTS = 12
 
 
 @dataclass(frozen=True)
