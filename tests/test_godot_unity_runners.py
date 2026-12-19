@@ -588,10 +588,44 @@ def test_godot_syntax_error_mocked_and_real(monkeypatch, tmp_path):
             ["godot"], 1, "",
             'SCRIPT ERROR: Parse Error: Preload file "res://scripts/other.gd" does not exist.\n'
             'SCRIPT ERROR: Parse Error: Could not find type "Enemy" in the current scope.\n'
+            'SCRIPT ERROR: Parse Error: The variable type is being inferred from a Variant value, so it will be typed as Variant. (Warning treated as error.)\n'
             'ERROR: Failed to load script "/tmp/x.gd" with error "Parse error".\n',
         )
 
     monkeypatch.setattr(subprocess, "run", fake_run_unresolved)
+    assert mutants.godot_syntax_error("scripts/calc.gd", "extends Node\n") is False
+
+    # Unresolved project type MUST NOT mask a real resolved-type method/member error in the same file
+    def fake_run_mixed_real_and_unresolved(*_a, **_kw):
+        return subprocess.CompletedProcess(
+            ["godot"], 1, "",
+            'SCRIPT ERROR: Parse Error: Could not find type "FarmGrid" in the current scope.\n'
+            'SCRIPT ERROR: Parse Error: Cannot find member "affine" in base "Transform2D".\n'
+            'SCRIPT ERROR: Parse Error: Function "affine()" not found in base Transform2D.\n'
+            'ERROR: Failed to load script "/tmp/x.gd" with error "Parse error".\n',
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run_mixed_real_and_unresolved)
+    assert mutants.godot_syntax_error("scripts/calc.gd", "extends Node\n") is True
+
+    def fake_run_member_only(*_a, **_kw):
+        return subprocess.CompletedProcess(
+            ["godot"], 1, "",
+            'SCRIPT ERROR: Parse Error: Cannot find member "affine" in base "Transform2D".\n'
+            'ERROR: Failed to load script "/tmp/x.gd" with error "Parse error".\n',
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run_member_only)
+    assert mutants.godot_syntax_error("scripts/calc.gd", "extends Node\n") is True
+
+    def fake_run_variant_only(*_a, **_kw):
+        return subprocess.CompletedProcess(
+            ["godot"], 1, "",
+            'SCRIPT ERROR: Parse Error: The variable type is being inferred from a Variant value, so it will be typed as Variant. (Warning treated as error.)\n'
+            'ERROR: Failed to load script "/tmp/x.gd" with error "Parse error".\n',
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run_variant_only)
     assert mutants.godot_syntax_error("scripts/calc.gd", "extends Node\n") is False
 
     def fake_run_nonparse(*_a, **_kw):
@@ -617,6 +651,11 @@ def test_godot_syntax_error_mocked_and_real(monkeypatch, tmp_path):
             'class_name Hero\nextends Node\nconst W = preload("res://scripts/weapon.gd")\n'
             "func f(e: Enemy) -> int:\n\treturn GameState.score + 1\n",
         ) is False
+        assert mutants.godot_syntax_error(
+            "scripts/farm_input.gd",
+            "extends Node\nvar grid: FarmGrid\n"
+            "func f(pos: Vector2) -> Vector2:\n\treturn get_viewport().get_canvas_transform().affine() * pos\n",
+        ) is True
 
     # Verify validate() rejects invalid GDScript mutant when multilang=True
     gd_file = tmp_path / "scripts/calc.gd"

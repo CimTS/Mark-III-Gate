@@ -31,8 +31,8 @@ NODE_CHECKED = (".js", ".mjs", ".cjs")
 _GODOT_UNRESOLVED_CONTEXT_RE = re.compile(
     r"Preload file\b|res://|Could not find base class\b|Could not find type\b"
     r"|Could not resolve\b|not declared in the current scope\b"
-    r"|Cannot find (?:member|property|constant|static)\b|not found in base\b"
-    r"|Cannot infer the type\b|Cannot load\b|Could not find class\b",
+    r"|Cannot infer the type\b|inferred from a Variant value\b"
+    r"|Cannot load\b|Could not find class\b",
     re.IGNORECASE,
 )
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
@@ -434,9 +434,9 @@ def godot_syntax_error(path: str, text: str) -> bool:
     combined = (p.stdout or "") + "\n" + (p.stderr or "")
     parse_errors = re.findall(r"Parse Error:\s*(.+)", combined)
     if parse_errors:
-        # Godot runs its full syntax parser before semantic analysis; any unresolved project-context
-        # error means the file parsed cleanly and only lacked project class_name/res:// context.
-        return not any(_GODOT_UNRESOLVED_CONTEXT_RE.search(err) for err in parse_errors)
+        # Every Parse Error must be an unresolved project-context error; any real
+        # syntax or resolved-type member/method error rejects the mutant.
+        return not all(_GODOT_UNRESOLVED_CONTEXT_RE.search(err) for err in parse_errors)
     return (
         "Failed to load script" in combined
         and "Parse error" in combined
