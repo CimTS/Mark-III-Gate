@@ -51,7 +51,7 @@ def js_repo(make_repo):
     ("auto", ("foo.mjs", "tests/foo.test.mjs"), None, "node"),
     ("auto", ("foo.js", "foo.test.js"), None, "node"),
     ("auto", ("foo.cjs", "src/__tests__/foo.test.cjs"), None, "node"),
-    ("auto", ("calc.py", "tests/test_calc.py"), "make test", "pytest"),
+    ("auto", ("calc.py", "tests/test_calc.py"), "make test", "generic"),
     ("auto", ("foo.mjs",), "node --test tests/foo.test.mjs", "node"),
     ("auto", ("lib.rs",), "cargo test", "generic"),
     ("auto", ("main.go", "main_test.go"), "go test ./...", "generic"),

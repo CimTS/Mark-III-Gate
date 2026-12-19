@@ -6,15 +6,15 @@ from pathlib import Path
 from mark_skeptic.evidence import observe
 from mark_skeptic.models import RedFirstResult
 from mark_skeptic.proc import git
-from mark_skeptic.scope import is_language_test_path, is_test_path
+from mark_skeptic.scope import is_test_file
 
 TEST_TIMEOUT = 600
 
 
-def revert_fix(work: Path, base: str, changed, *, multilang: bool = False) -> tuple[str, ...]:
+def revert_fix(work: Path, base: str, changed, *, multilang: bool = False,
+               test_globs: tuple[str, ...] = ()) -> tuple[str, ...]:
     """Put every non-test changed file back to its base state; return those files."""
-    test = is_language_test_path if multilang else is_test_path
-    fix = tuple(p for p in changed if not test(p))
+    fix = tuple(p for p in changed if not is_test_file(p, multilang=multilang, test_globs=test_globs))
     for path in fix:
         if git(work, "cat-file", "-e", f"{base}:{path}").ok:
             git(work, "checkout", base, "--", path)
@@ -25,34 +25,55 @@ def revert_fix(work: Path, base: str, changed, *, multilang: bool = False) -> tu
 
 def restore(work: Path) -> None:
     git(work, "reset", "--hard", "--quiet", "HEAD")
-    git(work, "clean", "-fdq")
+    git(work, "clean", "-fdxq")
 
 
 def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float = TEST_TIMEOUT,
-              runner: str = "pytest"):
+              runner: str = "pytest", build_cmd: str | None = None,
+              build_timeout: float | None = None, junit_dir: str | None = None):
+    if runner == "generic":
+        from mark_skeptic import generic_observer
+        return generic_observer.observe(work, test_cmd, timeout, env, changed=changed,
+                                        build_cmd=build_cmd, build_timeout=build_timeout)
+    if runner == "junit":
+        from mark_skeptic import junit_observer
+        return junit_observer.observe(work, test_cmd, timeout, env, changed=changed,
+                                      junit_dir=junit_dir, build_cmd=build_cmd, build_timeout=build_timeout)
+    if runner == "tap":
+        from mark_skeptic import tap_observer
+        return tap_observer.observe(work, test_cmd, timeout, env, changed=changed,
+                                    build_cmd=build_cmd, build_timeout=build_timeout)
+    if runner == "java":
+        from mark_skeptic import java_observer
+        report_dirs = (junit_dir,) if junit_dir else ()
+        return java_observer.observe(work, test_cmd, timeout, env, changed=changed,
+                                     report_dirs=report_dirs, build_cmd=build_cmd, build_timeout=build_timeout)
+    if build_cmd and build_cmd.strip():
+        from mark_skeptic.generic_observer import run_build
+        failed = run_build(work, build_cmd, timeout if build_timeout is None else build_timeout, env)
+        if failed is not None:
+            return failed
     if runner == "node":
         from mark_skeptic import node_observer
         return node_observer.observe(work, test_cmd, timeout, env, changed=changed)
-    if runner == "java":
-        from mark_skeptic import java_observer
-        return java_observer.observe(work, test_cmd, timeout, env, changed=changed)
-    if runner == "generic":
-        from mark_skeptic import generic_observer
-        return generic_observer.observe(work, test_cmd, timeout, env, changed=changed)
     return observe(work, test_cmd, timeout, env, changed=changed)
 
 
 def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_TIMEOUT, *,
-          runner: str = "pytest") -> RedFirstResult:
+          runner: str = "pytest", test_globs: tuple[str, ...] = (),
+          build_cmd: str | None = None, build_timeout: float | None = None,
+          junit_dir: str | None = None) -> RedFirstResult:
     """Both runs must finish the same cases. A setup, import or collection failure cannot establish red."""
     try:
-        fix = revert_fix(work, base, changed, multilang=runner != "pytest")
-        reverted = (run_tests(work, test_cmd, changed=fix, timeout=timeout, runner=runner)
+        fix = revert_fix(work, base, changed, multilang=runner != "pytest", test_globs=test_globs)
+        reverted = (run_tests(work, test_cmd, changed=fix, timeout=timeout, runner=runner,
+                              build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
                     if fix else None)
     finally:
         restore(work)
     try:
-        restored = run_tests(work, test_cmd, timeout=timeout, runner=runner)
+        restored = run_tests(work, test_cmd, timeout=timeout, runner=runner,
+                             build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
     finally:
         restore(work)
     n = len(restored.cases)

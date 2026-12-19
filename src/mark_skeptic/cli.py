@@ -16,11 +16,21 @@ from mark_skeptic.models import EXIT_CODES, Evidence, GateResult, IdentityResult
 from mark_skeptic.report import report_name, write_report
 from mark_skeptic.verdict import decide
 
-RUNNERS = ("auto", "pytest", "node", "java", "generic")
+RUNNERS = ("auto", "pytest", "node", "java", "junit", "tap", "generic")
 NODE_TEST_SUFFIXES = (".test.mjs", ".test.js", ".test.cjs")
 JAVA_CMD_NAMES = frozenset({"gradle", "gradlew", "gradlew.bat", "mvn", "mvnw", "mvnw.cmd"})
 JAVA_GRADLE_MARKERS = ("gradlew", "build.gradle", "build.gradle.kts")
 JAVA_MAVEN_MARKERS = ("mvnw", "pom.xml")
+
+
+def _mutant_workers(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if not 1 <= n <= mutants.MAX_WORKERS_LIMIT:
+        raise argparse.ArgumentTypeError(f"must be between 1 and {mutants.MAX_WORKERS_LIMIT}")
+    return n
 
 EPILOG = """exit codes: 0 REAL, 1 WEAK, 2 SUSPICIOUS, 3 preflight/infrastructure/usage error
 
@@ -67,19 +77,28 @@ def build_parser() -> argparse.ArgumentParser:
                    "Gradle/Maven targeted test command for java)")
     t.add_argument("--runner", choices=RUNNERS, default="auto",
                    help="test runner for red-first, mutants and the default gate (default: auto). "
-                   "auto: pytest when the patch changes Python tests or --test-cmd invokes pytest; "
-                   "node when it changes .test.mjs/.test.js/.test.cjs files or --test-cmd starts with node; "
-                   "java when it changes Java test files, --test-cmd invokes gradle/gradlew/mvn/mvnw, "
-                   "or (without --test-cmd) Gradle/Maven build files are present; "
-                   "generic when --test-cmd names any other command; otherwise pytest. "
+                   "auto: when --test-cmd is given, classifies --test-cmd first (pytest, node, java, "
+                   "junit when --junit-dir is also given, else generic); without --test-cmd, falls back "
+                   "to changed test files (Python, Node, Java) and Gradle/Maven build markers. "
                    "Explicit --runner always wins in mixed-language repositories.")
+    t.add_argument("--test-globs", nargs="+", action="extend", default=[], metavar="GLOB",
+                   help="fnmatch globs identifying test files (overrides heuristic test-path classification "
+                   "for red-first and mutation testing)")
+    t.add_argument("--build-cmd",
+                   help="optional build command run before targeted tests and gate "
+                   "(build failure or timeout fails closed as incomplete)")
+    t.add_argument("--build-timeout", type=float, default=None, metavar="S",
+                   help="timeout in seconds for --build-cmd (default: --test-timeout)")
+    t.add_argument("--junit-dir", default=None, metavar="DIR",
+                   help="directory containing JUnit XML reports (for --runner junit or extra reports for "
+                   "--runner java; env fallback: MARK_SKEPTIC_JUNIT_DIR)")
     t.add_argument("--test-timeout", type=float, default=red_first.TEST_TIMEOUT, metavar="S")
     t.add_argument("--gate-cmd", help="full-suite gate command run with bash in the scratch tree "
                    "(default: '<python> -m pytest -q -p no:cacheprovider' for pytest, "
                    "'node --test' for node, or Gradle/Maven full test command for java)")
     t.add_argument("--no-gate", action="store_true", help="skip the full-suite gate (noted in the report)")
     t.add_argument("--baseline-count", type=int, metavar="N",
-                   help="minimum passed test count the gate must report (pytest summary or JUnit XML for java); "
+                   help="minimum passed test count the gate must report (pytest summary, JUnit XML, TAP, or node); "
                    "fewer counts as dropped tests")
     t.add_argument("--gate-timeout", type=float, default=gate.GATE_TIMEOUT, metavar="S")
     m = p.add_argument_group("mutation testing")
@@ -90,6 +109,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="auto: '/v1' in the URL path means OpenAI-compatible, otherwise Ollama")
     m.add_argument("--llm-timeout", type=float, default=llm.LLM_TIMEOUT, metavar="S")
     m.add_argument("--max-mutants", type=int, default=mutants.MAX_MUTANTS, metavar="N")
+    m.add_argument("--mutant-workers", type=_mutant_workers, default=mutants.MAX_WORKERS, metavar="N",
+                   help=f"parallel mutant workers, 1..{mutants.MAX_WORKERS_LIMIT} (default: {mutants.MAX_WORKERS})")
     m.add_argument("--no-llm", action="store_true", help="skip LLM mutation testing")
     m.add_argument("--allow-deterministic-only", action="store_true",
                    help="accept REAL without LLM mutation evidence (pure CI mode)")
@@ -142,24 +163,27 @@ def _has_java_build_markers(work: Path) -> bool:
     return any((work / marker).is_file() for marker in (*JAVA_GRADLE_MARKERS, *JAVA_MAVEN_MARKERS))
 
 
-def select_runner(requested: str, changed, test_cmd: str | None, work: Path | None = None) -> str:
-    """Resolve --runner auto from the changed files, explicit --test-cmd, and repo build markers."""
+def select_runner(requested: str, changed, test_cmd: str | None, work: Path | None = None, *,
+                  junit_dir: str | None = None) -> str:
+    """Resolve --runner auto: classify explicit --test-cmd first, else changed files and build markers."""
     if requested != "auto":
         return requested
-    if _is_pytest_cmd(test_cmd):
-        return "pytest"
+    if test_cmd and test_cmd.strip():
+        if _is_pytest_cmd(test_cmd):
+            return "pytest"
+        if _starts_with_node(test_cmd):
+            return "node"
+        if _is_java_cmd(test_cmd):
+            return "java"
+        if junit_dir and str(junit_dir).strip():
+            return "junit"
+        return "generic"
     if any(scope.is_test_path(p) and p.endswith(".py") for p in changed):
         return "pytest"
-    if _starts_with_node(test_cmd):
-        return "node"
     if any(p.endswith(NODE_TEST_SUFFIXES) and scope.is_language_test_path(p) for p in changed):
         return "node"
-    if _is_java_cmd(test_cmd):
-        return "java"
     if any(scope.is_java_test_path(p) for p in changed):
         return "java"
-    if test_cmd:
-        return "generic"
     if work is not None and _has_java_build_markers(work):
         return "java"
     return "pytest"
@@ -175,8 +199,11 @@ def _java_test_class(path: str) -> str:
     return PurePosixPath(path).stem
 
 
-def default_java_cmd(work: Path, changed) -> str:
-    tests = [_java_test_class(p) for p in changed if scope.is_java_test_path(p) and (work / p).is_file()]
+def default_java_cmd(work: Path, changed, *, test_globs: tuple[str, ...] = ()) -> str:
+    tests = [_java_test_class(p) for p in changed
+             if (p.endswith(".java") and scope.is_test_file(p, multilang=True, test_globs=test_globs)
+                 if test_globs else scope.is_java_test_path(p))
+             and (work / p).is_file()]
     if any((work / m).is_file() for m in JAVA_GRADLE_MARKERS):
         tool = "./gradlew" if (work / "gradlew").is_file() else "gradle"
         if tests:
@@ -201,17 +228,18 @@ def default_java_gate_cmd(work: Path) -> str:
     return ""
 
 
-def default_node_cmd(work: Path, changed) -> str:
-    tests = [p for p in changed if p.endswith(NODE_TEST_SUFFIXES) and scope.is_language_test_path(p)
+def default_node_cmd(work: Path, changed, *, test_globs: tuple[str, ...] = ()) -> str:
+    tests = [p for p in changed if p.endswith(NODE_TEST_SUFFIXES)
+             and scope.is_test_file(p, multilang=True, test_globs=test_globs)
              and (work / p).is_file()]
     if not tests:
         return ""
     return " ".join(["node", "--test", "--test-reporter=tap", *map(shlex.quote, tests)])
 
 
-def default_test_cmd(work: Path, changed, python: str) -> str:
-    tests = [p for p in changed if scope.is_test_path(p) and p.endswith(".py")
-             and Path(p).name != "conftest.py" and (work / p).is_file()]
+def default_test_cmd(work: Path, changed, python: str, *, test_globs: tuple[str, ...] = ()) -> str:
+    tests = [p for p in changed if scope.is_test_file(p, multilang=False, test_globs=test_globs)
+             and p.endswith(".py") and Path(p).name != "conftest.py" and (work / p).is_file()]
     if not tests:
         return ""
     return " ".join([shlex.quote(python), "-m", "pytest", "-q", "-p", "no:cacheprovider",
@@ -229,19 +257,21 @@ def pipeline(args, root: Path) -> Evidence:
     sc = scope.check(ident.changed, args.allowed_files, args.allowed_globs)
     if sc.stray:
         return Evidence(ident, sc, llm=llm_status, allow_deterministic_only=allow)
-    runner = select_runner(args.runner, ident.changed, args.test_cmd, work=work)
+    test_globs = tuple(args.test_globs)
+    build_timeout = args.build_timeout if args.build_timeout is not None else args.test_timeout
+    runner = select_runner(args.runner, ident.changed, args.test_cmd, work=work, junit_dir=args.junit_dir)
     if runner == "node":
-        test_cmd = args.test_cmd or default_node_cmd(work, ident.changed)
+        test_cmd = args.test_cmd or default_node_cmd(work, ident.changed, test_globs=test_globs)
     elif runner == "java":
-        test_cmd = args.test_cmd or default_java_cmd(work, ident.changed)
-    elif runner == "generic":
+        test_cmd = args.test_cmd or default_java_cmd(work, ident.changed, test_globs=test_globs)
+    elif runner in ("generic", "junit", "tap"):
         test_cmd = args.test_cmd or ""
     else:
-        test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python)
+        test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python, test_globs=test_globs)
     if args.no_gate:
         gate_res = GateResult(False, detail="skipped")
-    elif runner == "generic" and not args.gate_cmd and not test_cmd:
-        gate_res = GateResult(True, False, 0, None, "generic runner needs --test-cmd")
+    elif runner in ("generic", "junit", "tap") and not args.gate_cmd and not test_cmd:
+        gate_res = GateResult(True, False, 0, None, f"{runner} runner needs --test-cmd")
     else:
         if args.gate_cmd:
             cmd = args.gate_cmd
@@ -249,7 +279,7 @@ def pipeline(args, root: Path) -> Evidence:
             cmd = "node --test"
         elif runner == "java":
             cmd = default_java_gate_cmd(work) or test_cmd
-        elif runner == "generic":
+        elif runner in ("generic", "junit", "tap"):
             cmd = test_cmd
         else:
             cmd = f"{shlex.quote(args.python)} -m pytest -q -p no:cacheprovider"
@@ -257,12 +287,16 @@ def pipeline(args, root: Path) -> Evidence:
             gate_res = GateResult(True, False, 0, None, "java runner needs --gate-cmd or a Gradle/Maven build file")
         else:
             gate_res = gate.run_gate(work, cmd, timeout=args.gate_timeout,
-                                     baseline_count=args.baseline_count, runner=runner)
+                                     baseline_count=args.baseline_count, runner=runner,
+                                     build_cmd=args.build_cmd, build_timeout=build_timeout,
+                                     junit_dir=args.junit_dir)
             red_first.restore(work)
     if test_cmd:
-        red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout, runner=runner)
-    elif runner == "generic":
-        red = RedFirstResult(False, False, False, "generic runner needs --test-cmd")
+        red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout,
+                              runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
+                              build_timeout=build_timeout, junit_dir=args.junit_dir)
+    elif runner in ("generic", "junit", "tap"):
+        red = RedFirstResult(False, False, False, f"{runner} runner needs --test-cmd")
     elif runner == "java":
         red = RedFirstResult(False, False, False, "no Gradle/Maven build file in the repo and no --test-cmd")
     else:
@@ -276,7 +310,7 @@ def pipeline(args, root: Path) -> Evidence:
         llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", skipped="candidate checks failed")
     elif want_llm:
         # Only changed production files: test edits between retries must not change the proposal prompt.
-        diff = mutants.production_diff(work, ident.base, ident.changed, runner)
+        diff = mutants.production_diff(work, ident.base, ident.changed, runner, test_globs=test_globs)
         try:
             if diff is None:
                 raise llm.LlmError("cannot diff the candidate", "llm_config")
@@ -286,7 +320,9 @@ def pipeline(args, root: Path) -> Evidence:
                                         timeout=args.llm_timeout)
             found = mutants.run_mutants(specs, ident.changed, work, root / "mutants", test_cmd, ident.base,
                                         max_mutants=args.max_mutants, timeout=args.test_timeout,
-                                        runner=runner)
+                                        runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
+                                        build_timeout=build_timeout, junit_dir=args.junit_dir,
+                                        mutant_workers=args.mutant_workers)
         except llm.LlmError as exc:
             llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code, detail=exc.detail)
     return Evidence(ident, sc, gate_res, red, found, llm_status, allow)

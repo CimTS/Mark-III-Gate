@@ -21,29 +21,35 @@ from threading import Lock
 from mark_skeptic.models import MutantResult, MutantSpec
 from mark_skeptic.proc import git
 from mark_skeptic.red_first import TEST_TIMEOUT, run_tests
-from mark_skeptic.scope import is_language_test_path, is_lockfile, is_test_path
+from mark_skeptic.scope import is_lockfile, is_test_file
 
 MAX_MUTANTS = 12
 MAX_WORKERS = 4
+MAX_WORKERS_LIMIT = 16
 MAX_SNIPPET = 4000
 _COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache")
 NODE_CHECKED = (".js", ".mjs", ".cjs")
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
-def production_files(changed, runner: str = "pytest") -> tuple[str, ...]:
-    """Changed non-test files, sorted: the same classification run_mutants validates mutants against."""
-    test = is_language_test_path if runner != "pytest" else is_test_path
-    return tuple(sorted(p for p in changed if not test(p)))
+def production_files(changed, runner: str = "pytest", *,
+                     test_globs: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Changed non-test, non-lockfile files, sorted: the same classification run_mutants validates against."""
+    multilang = runner != "pytest"
+    return tuple(sorted(
+        p for p in changed
+        if not is_test_file(p, multilang=multilang, test_globs=test_globs) and not is_lockfile(p)
+    ))
 
 
-def production_diff(work: Path, base: str, changed, runner: str = "pytest") -> str | None:
+def production_diff(work: Path, base: str, changed, runner: str = "pytest", *,
+                    test_globs: tuple[str, ...] = ()) -> str | None:
     """base..HEAD diff restricted to changed production files (literal, sorted pathspecs).
 
-    Test files never reach the mutant proposer, so adding or editing tests between retries
-    leaves the prompt bytes unchanged. '' when no production file changed; None if git fails.
+    Test files and lockfiles never reach the mutant proposer, so adding or editing tests
+    between retries leaves the prompt bytes unchanged. '' when no production file changed; None if git fails.
     """
-    paths = production_files(changed, runner)
+    paths = production_files(changed, runner, test_globs=test_globs)
     if not paths:
         return ""
     d = git(work, "diff", "--no-renames", "--no-ext-diff", base, "HEAD", "--",
@@ -119,20 +125,21 @@ def node_syntax_error(path: str, text: str) -> bool:
 
 
 def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, *,
-             multilang: bool = False) -> str:
+             multilang: bool = False, test_globs: tuple[str, ...] = ()) -> str:
     """'' when the candidate may run, else why it is inadmissible."""
     p = PurePosixPath(spec.path)
-    test = is_language_test_path if multilang else is_test_path
-    if p.is_absolute() or ".." in p.parts or spec.path not in production or test(spec.path):
+    if p.is_absolute() or ".." in p.parts:
         return "not a production file changed by the patch"
-    if multilang and is_lockfile(spec.path):
+    if is_lockfile(spec.path):
         return "lockfiles are not mutated"
+    if spec.path not in production or is_test_file(spec.path, multilang=multilang, test_globs=test_globs):
+        return "not a production file changed by the patch"
     if not spec.old or len(spec.old) > MAX_SNIPPET or len(spec.new) > MAX_SNIPPET:
         return "empty or oversized snippet"
     target = work / spec.path
     try:
         data = target.read_bytes()
-        if multilang and b"\0" in data:
+        if b"\0" in data:
             return "binary file"
         text = data.decode("utf-8")
     except (OSError, UnicodeDecodeError):
@@ -145,7 +152,7 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, 
         return why
     if spec.path.endswith(".py"):
         try:
-            ast.parse(text.replace(spec.old, spec.new))
+            ast.parse(text.replace(spec.old, spec.new, 1))
         except (SyntaxError, ValueError):
             return "mutant is not valid Python"
     elif (multilang and spec.path.endswith(NODE_CHECKED)
@@ -155,22 +162,25 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, 
 
 
 def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str, original,
-             timeout: float, runner: str = "pytest") -> MutantResult:
+             timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
+             build_timeout: float | None = None, junit_dir: str | None = None) -> MutantResult:
     copy = scratch / f"slot-{slot}"
     try:
         shutil.rmtree(copy, ignore_errors=True)
         shutil.copytree(work, copy, ignore=_COPY_IGNORE)
         (copy / ".tmp").mkdir()
         target = copy / spec.path
-        target.write_text(target.read_text().replace(spec.old, spec.new))
+        mutated = target.read_bytes().decode("utf-8").replace(spec.old, spec.new, 1)
+        target.write_bytes(mutated.encode("utf-8"))
         proc = run_tests(copy, test_cmd, {**os.environ, "TMPDIR": str(copy / ".tmp")},
-                         changed=(spec.path,), timeout=timeout, runner=runner)
+                         changed=(spec.path,), timeout=timeout, runner=runner,
+                         build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
         if proc.ok:
             return MutantResult(spec, "survived")
         # "callfail": rc == 1, no collection/deselection problems, every case passed setup and
         # teardown, and every failing call was a non-import, non-syntax exception raised from
-        # test code. Anything else (setup/teardown/collection/import errors, timeouts, rc != 1)
-        # stays "incomplete" and is an error.
+        # test code (or a post-build fatal crash signal in generic_observer). Anything else
+        # (setup/teardown/collection/import/build errors, timeouts, rc != 1) stays "incomplete".
         if proc.outcome not in ("assertion", "production", "callfail"):
             return MutantResult(spec, "error", f"no completed behavioral failure (rc={proc.rc})")
         baseline = original()
@@ -179,7 +189,7 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
         if proc.cases != baseline:
             return MutantResult(spec, "error", "mutant lacks a matching clean test collection")
         return MutantResult(spec, "killed")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return MutantResult(spec, "error", f"{type(exc).__name__}")
     finally:
         shutil.rmtree(copy, ignore_errors=True)
@@ -187,12 +197,14 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
 
 def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: str, *,
                 max_mutants: int = MAX_MUTANTS, timeout: float = TEST_TIMEOUT,
-                runner: str = "pytest") -> tuple[MutantResult, ...]:
+                runner: str = "pytest", test_globs: tuple[str, ...] = (),
+                build_cmd: str | None = None, build_timeout: float | None = None,
+                junit_dir: str | None = None,
+                mutant_workers: int = MAX_WORKERS) -> tuple[MutantResult, ...]:
     """Inadmissible and trivial specs are reported, not run; survivors/errors are rerun serially."""
     specs = list(specs)[: max(0, max_mutants)]
     multilang = runner != "pytest"
-    test = is_language_test_path if multilang else is_test_path
-    production = frozenset(p for p in changed if not test(p))
+    production = frozenset(production_files(changed, runner, test_globs=test_globs))
     cache: dict[str, frozenset[int]] = {}
 
     def touched(path: str) -> frozenset[int]:
@@ -206,7 +218,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
     for i, spec in enumerate(specs):
         key = (spec.path, spec.old, spec.new)
         why = ("duplicate of an earlier mutant" if key in seen
-               else validate(spec, production, work, touched, multilang=multilang))
+               else validate(spec, production, work, touched, multilang=multilang, test_globs=test_globs))
         seen.add(key)
         if why:
             results[i] = MutantResult(spec, "invalid", why)
@@ -230,16 +242,24 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
                     shutil.copytree(work, control, ignore=_COPY_IGNORE)
                     (control / ".tmp").mkdir()
                     run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control / ".tmp")},
-                                    timeout=timeout, runner=runner)
+                                    timeout=timeout, runner=runner, build_cmd=build_cmd,
+                                    build_timeout=build_timeout, junit_dir=junit_dir)
                     cases = run.cases if run.ok else frozenset()
                 finally:
                     shutil.rmtree(control, ignore_errors=True)
             return cases
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        first = list(pool.map(lambda i: _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner),
-                              runnable))
+    workers = max(1, min(MAX_WORKERS_LIMIT, int(mutant_workers)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        first = list(pool.map(
+            lambda i: _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
+                               build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir),
+            runnable,
+        ))
     for i, r in zip(runnable, first):
-        results[i] = (_attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner)
-                      if r.status in ("survived", "error") else r)
+        results[i] = (
+            _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
+                     build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir)
+            if r.status in ("survived", "error") else r
+        )
     return tuple(r for r in results if r is not None)

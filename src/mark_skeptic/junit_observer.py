@@ -1,0 +1,255 @@
+"""Shared JUnit XML observer engine for --runner junit and --runner java.
+
+Before each test command runs, stale JUnit XML reports in the configured report directories are
+deleted and a filesystem mtime floor is recorded. Only fresh, well-formed, internally consistent
+JUnit XML reports written by that invocation are accepted. Missing report directories, stale or
+malformed XML, zero executed cases, all-skipped runs, <error> elements, and rc/count mismatches
+fail closed as "incomplete".
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
+
+from mark_skeptic.evidence import CaseRun
+from mark_skeptic.generic_observer import run_build
+from mark_skeptic.proc import run
+
+_LIMIT = 8 * 1024 * 1024
+_SKIP_DIRS = frozenset({".git", ".tmp"})
+
+
+def resolve_report_dirs(work: Path, env: dict[str, str] | None,
+                        report_dirs: Iterable[str | Path] = (), *,
+                        env_fallback_only: bool = False) -> tuple[Path, ...]:
+    """Resolve repo-contained JUnit XML report directories (blocking traversal outside work)."""
+    root = work.resolve()
+    raw: list[str | Path] = [item for item in report_dirs if str(item).strip()]
+    if not env_fallback_only or not raw:
+        env_dir = (env or os.environ).get("MARK_SKEPTIC_JUNIT_DIR", "").strip()
+        if env_dir:
+            raw.append(env_dir)
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for item in raw:
+        p = Path(item)
+        cand = (p if p.is_absolute() else root / p).resolve()
+        try:
+            cand.relative_to(root)
+        except ValueError:
+            continue
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    return tuple(out)
+
+
+def discover_xmls_in_dirs(dirs: Iterable[Path]) -> list[Path]:
+    """Locate .xml files inside existing directories in dirs."""
+    found: set[Path] = set()
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+            cur = Path(dirpath)
+            for name in filenames:
+                if name.lower().endswith(".xml"):
+                    found.add((cur / name).resolve())
+    return sorted(found)
+
+
+def clean_xmls(paths: Iterable[Path]) -> None:
+    """Remove pre-existing JUnit XML reports before launching a test command."""
+    for xml_path in paths:
+        try:
+            xml_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def mtime_floor_ns(work: Path) -> int:
+    """Filesystem-consistent mtime floor recorded right before spawning the test command."""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=work, prefix=".mark-junit-floor-", delete=False) as fh:
+            tmp_path = Path(fh.name)
+        return tmp_path.stat().st_mtime_ns
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _parse_nonneg_int(val: str | None) -> int | None:
+    if val is None:
+        return None
+    s = val.strip()
+    if not s or not s.isdigit():
+        return None
+    return int(s)
+
+
+def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]], *,
+                       timed_out: bool = False,
+                       require_classname: bool = False,
+                       failure_validator: Callable[[str, ET.Element], bool] | None = None) -> CaseRun:
+    """Strictly classify a completed test invocation from fresh JUnit XML bytes."""
+    invalid = CaseRun(rc, out, "incomplete")
+    if timed_out or rc < 0 or rc in (124, 126, 127) or rc > 125:
+        return invalid
+    if not xml_docs:
+        return invalid
+    total_bytes = sum(len(data) for _, data in xml_docs)
+    if total_bytes == 0 or total_bytes > _LIMIT:
+        return invalid
+
+    all_cases: set[str] = set()
+    executed_cases: set[str] = set()
+    passed = failed = errored = skipped = non_assertion = 0
+
+    for _, data in xml_docs:
+        if not data:
+            return invalid
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError:
+            return invalid
+        if root.tag == "testsuite":
+            suites = [root]
+        elif root.tag == "testsuites":
+            suites = [child for child in root if child.tag == "testsuite"]
+            if not suites:
+                return invalid
+        else:
+            return invalid
+
+        for suite in suites:
+            suite_name = (suite.attrib.get("name") or "").strip()
+            tcs = [child for child in suite if child.tag == "testcase"]
+            suite_failures = suite_errors = suite_skipped = 0
+            for tc in tcs:
+                classname = (tc.attrib.get("classname") or "").strip()
+                name = (tc.attrib.get("name") or "").strip()
+                if not name or (require_classname and not classname):
+                    return invalid
+                prefix = classname or suite_name
+                case_id = f"{prefix}#{name}" if prefix else name
+                if case_id in all_cases:
+                    return invalid
+                all_cases.add(case_id)
+
+                skipped_els = [c for c in tc if c.tag == "skipped"]
+                error_els = [c for c in tc if c.tag == "error"]
+                failure_els = [c for c in tc if c.tag == "failure"]
+                if skipped_els and (error_els or failure_els):
+                    return invalid
+                if skipped_els:
+                    suite_skipped += 1
+                    skipped += 1
+                    continue
+                executed_cases.add(case_id)
+                if error_els:
+                    suite_errors += 1
+                    errored += 1
+                    continue
+                if failure_els:
+                    suite_failures += 1
+                    failed += 1
+                    if failure_validator is not None and not all(failure_validator(name, el) for el in failure_els):
+                        non_assertion += 1
+                    continue
+                passed += 1
+
+            for attr, actual in (("tests", len(tcs)), ("failures", suite_failures),
+                                 ("errors", suite_errors), ("skipped", suite_skipped)):
+                if attr in suite.attrib:
+                    declared = _parse_nonneg_int(suite.attrib.get(attr))
+                    if declared is None or declared != actual:
+                        return invalid
+
+    total = passed + failed + errored + skipped
+    executed = passed + failed + errored
+    if total == 0 or executed == 0:
+        return invalid
+    if errored > 0 or non_assertion > 0:
+        return invalid
+    if rc == 0:
+        if failed == 0 and passed > 0:
+            return CaseRun(0, out, "pass", frozenset(executed_cases))
+        return invalid
+    if failed > 0:
+        return CaseRun(rc, out, "assertion", frozenset(executed_cases))
+    return invalid
+
+
+def observe_with_discovery(work: Path, test_cmd: str, timeout: float, env=None, *,
+                           discover_fn: Callable[[], list[Path]],
+                           build_cmd: str | None = None,
+                           build_timeout: float | None = None,
+                           require_classname: bool = False,
+                           failure_validator: Callable[[str, ET.Element], bool] | None = None) -> CaseRun:
+    """Clean reports, optionally build, run test_cmd, and classify only fresh JUnit XML."""
+    if not test_cmd or not test_cmd.strip():
+        return CaseRun(127, "", "unsupported")
+    merged = {**os.environ, **env} if env else dict(os.environ)
+    clean_xmls(discover_fn())
+    if build_cmd and build_cmd.strip():
+        btimeout = timeout if build_timeout is None else build_timeout
+        failed = run_build(work, build_cmd, btimeout, merged)
+        if failed is not None:
+            return failed
+        clean_xmls(discover_fn())
+    floor_ns = mtime_floor_ns(work)
+
+    shell = shutil.which("bash") or "sh"
+    proc = run([shell, "-c", test_cmd], cwd=work, timeout=timeout, env=merged)
+    if proc.timed_out or proc.rc < 0 or proc.rc in (124, 126, 127) or proc.rc > 125:
+        return CaseRun(proc.rc, proc.out, "incomplete")
+
+    xml_paths = discover_fn()
+    if not xml_paths:
+        return CaseRun(proc.rc, proc.out, "incomplete")
+
+    xml_docs: list[tuple[str, bytes]] = []
+    total_bytes = 0
+    for xml_path in xml_paths:
+        try:
+            st = xml_path.stat()
+            if st.st_mtime_ns < floor_ns:
+                return CaseRun(proc.rc, proc.out, "incomplete")
+            data = xml_path.read_bytes()
+        except OSError:
+            return CaseRun(proc.rc, proc.out, "incomplete")
+        total_bytes += len(data)
+        if total_bytes > _LIMIT:
+            return CaseRun(proc.rc, proc.out, "incomplete")
+        xml_docs.append((xml_path.name, data))
+
+    return classify_junit_xml(proc.rc, proc.out, xml_docs, timed_out=proc.timed_out,
+                              require_classname=require_classname, failure_validator=failure_validator)
+
+
+def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
+            junit_dir: str | Path | None = None, report_dirs: Iterable[str | Path] = (),
+            build_cmd: str | None = None, build_timeout: float | None = None) -> CaseRun:
+    """Run test_cmd and classify fresh JUnit XML strictly from junit_dir / MARK_SKEPTIC_JUNIT_DIR."""
+    if not test_cmd or not test_cmd.strip():
+        return CaseRun(127, "", "unsupported")
+    merged = {**os.environ, **env} if env else dict(os.environ)
+    explicit: list[str | Path] = []
+    if junit_dir is not None and str(junit_dir).strip():
+        explicit.append(junit_dir)
+    explicit.extend(report_dirs)
+    dirs = resolve_report_dirs(work, merged, explicit, env_fallback_only=True)
+    if not dirs:
+        return CaseRun(127, "", "incomplete")
+    return observe_with_discovery(
+        work, test_cmd, timeout, merged,
+        discover_fn=lambda: discover_xmls_in_dirs(dirs),
+        build_cmd=build_cmd, build_timeout=build_timeout,
+        require_classname=False, failure_validator=None,
+    )
