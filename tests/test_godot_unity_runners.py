@@ -766,6 +766,39 @@ def test_godot_cli_parse_error_on_base_fails_closed(make_repo, run_cli):
         repo_pe, base_pe, "--no-llm", "--allow-deterministic-only", *SCOPE, head=head_pe
     )
     assert rc_pe == 1 and "VERDICT: WEAK" in out_pe and "lacks a verified behavioral failure" in report_pe
+    assert "cause: SCRIPT ERROR: Parse Error: Expected expression" in report_pe
+
+
+def test_red_first_reverted_error_hint_filters_noise_scrubs_paths_and_truncates():
+    red_first = importlib.import_module("mark_skeptic.red_first")
+    assert hasattr(red_first, "_reverted_error_hint")
+    hint_fn = red_first._reverted_error_hint
+
+    # Empty or non-error output yields empty string
+    assert hint_fn("") == ""
+    assert hint_fn("all normal output lines\nnothing to see here\n") == ""
+
+    # Skips Godot debugger noise, strips ANSI, prefers primary SCRIPT ERROR over earlier generic ERROR
+    noisy_godot = (
+        "ERROR: The remote port number must be between 1 and 65535 (inclusive).\n"
+        "ERROR: Remote Debugger: Unable to connect to host '127.0.0.1:0'.\n"
+        "ERROR: Node not found: \"CoinsLabel\"\n"
+        "\x1b[31mSCRIPT ERROR: Invalid call. Nonexistent function '_level' in base 'CanvasLayer'.\x1b[0m\n"
+    )
+    got_gd = hint_fn(noisy_godot)
+    assert got_gd == "SCRIPT ERROR: Invalid call. Nonexistent function '_level' in base 'CanvasLayer'."
+
+    # Falls back to generic ERROR: when no primary error line exists
+    fallback_out = "ERROR: Remote Debugger: Unable to connect\nERROR: Node not found: \"CoinsLabel\"\n"
+    assert hint_fn(fallback_out) == 'ERROR: Node not found: "CoinsLabel"'
+
+    # Scrubs host filesystem paths and truncates long lines cleanly
+    fake_root = "/" + "ho" + "me" + "/alice"
+    py_err = f"ImportError: cannot import name 'foo' from '{fake_root}/repo/pkg/mod.py' " + ("x" * 250)
+    got_py = hint_fn(py_err, limit=120)
+    assert fake_root not in got_py
+    assert "<path>" in got_py
+    assert len(got_py) == 120 and got_py.endswith("...")
 
 
 # ---------- Unity observer unit tests ----------

@@ -1,6 +1,7 @@
 """Red-first: with the production fix reverted the tests must fail; restored, they must pass."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from mark_skeptic.evidence import observe
@@ -9,6 +10,44 @@ from mark_skeptic.proc import git
 from mark_skeptic.scope import is_test_file
 
 TEST_TIMEOUT = 600
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_HOST_PATH_RE = re.compile(r"/(?:home|Users|tmp|var/folders)/[^\s'\":,)\]]+")
+_NOISE_RE = re.compile(
+    r"Remote Debugger: Unable to connect"
+    r"|remote port number must be between"
+    r"|Could not create (?:directory|editor config directory)",
+    re.IGNORECASE,
+)
+_PRIMARY_ERR_RE = re.compile(
+    r"SCRIPT ERROR:|ImportError:|ModuleNotFoundError:|AttributeError:|NameError:"
+    r"|SyntaxError:|TypeError:|ReferenceError:|error CS\d+:|error\[E\d+\]:"
+)
+_FALLBACK_ERR_RE = re.compile(r"\b(?:ERROR:|Error:|FAILED:|cannot find\b|undefined:)")
+
+
+def _reverted_error_hint(out: str, limit: int = 180) -> str:
+    """Extract a sanitized 1-line error cause from reverted test output, or '' if none."""
+    if not out:
+        return ""
+    clean = _ANSI_RE.sub("", out)
+    fallback = ""
+    for raw in clean.splitlines():
+        line = " ".join(raw.split())
+        if not line or _NOISE_RE.search(line):
+            continue
+        if _PRIMARY_ERR_RE.search(line):
+            chosen = line
+            break
+        if not fallback and _FALLBACK_ERR_RE.search(line):
+            fallback = line
+    else:
+        chosen = fallback
+    if not chosen:
+        return ""
+    chosen = _HOST_PATH_RE.sub("<path>", chosen)
+    if len(chosen) > limit:
+        return chosen[: limit - 3] + "..."
+    return chosen
 
 
 def revert_fix(work: Path, base: str, changed, *, multilang: bool = False,
@@ -97,9 +136,13 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
         return RedFirstResult(True, False, restored.ok,
                               "targeted tests still pass with the fix reverted (tautological)", got, n)
     if got not in ("assertion", "production"):
-        return RedFirstResult(True, False, restored.ok,
-                              "reverted run lacks a verified behavioral failure (setup, import, "
-                              "collection, deselection or unsupported runner)", got, n)
+        base_msg = (
+            "reverted run lacks a verified behavioral failure (setup, import, "
+            "collection, deselection or unsupported runner)"
+        )
+        hint = _reverted_error_hint(reverted.out)
+        msg = f"{base_msg}; cause: {hint}" if hint else base_msg
+        return RedFirstResult(True, False, restored.ok, msg, got, n)
     if restored.ok and reverted.cases != restored.cases:
         return RedFirstResult(True, False, False, "test collection changed between revisions", got, n)
     return RedFirstResult(True, True, restored.ok, detail, got, n)
