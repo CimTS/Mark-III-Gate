@@ -3,6 +3,9 @@ build gating, signal classification, JUnit/TAP/Node observers, git clean -fdxq, 
 """
 from __future__ import annotations
 
+import importlib
+import importlib.util
+import inspect
 import os
 import shutil
 import sys
@@ -14,11 +17,9 @@ from mark_skeptic import (
     cli,
     gate,
     generic_observer,
-    junit_observer,
     mutants,
     red_first,
     scope,
-    tap_observer,
 )
 from mark_skeptic.models import MutantSpec
 
@@ -105,6 +106,8 @@ def test_is_test_path_unchanged_for_pure_pytest():
 
 
 def test_test_globs_override_heuristics():
+    assert "test_globs" in inspect.signature(scope.is_language_test_path).parameters
+    assert hasattr(scope, "is_test_file")
     globs = ("harness/*", "checks/*.py")
     assert scope.is_language_test_path("harness/verify.sh", test_globs=globs) is True
     assert scope.is_language_test_path("checks/run.py", test_globs=globs) is True
@@ -194,7 +197,11 @@ def test_lockfile_excluded_from_production_diff(make_repo):
     ("tap", ("calc.py", "tests/test_calc.py"), "sh run.sh", None, "tap"),
 ])
 def test_select_runner_precedence(requested, changed, test_cmd, junit_dir, want):
-    assert cli.select_runner(requested, changed, test_cmd, junit_dir=junit_dir) == want
+    if junit_dir is not None:
+        assert "junit_dir" in inspect.signature(cli.select_runner).parameters
+        assert cli.select_runner(requested, changed, test_cmd, junit_dir=junit_dir) == want
+    else:
+        assert cli.select_runner(requested, changed, test_cmd) == want
 
 
 # ---------- Assembly + Python harness (make test) ----------
@@ -234,6 +241,7 @@ def test_assembly_plus_python_harness_with_make_test(make_repo, run_cli, fake_ll
 # ---------- --build-cmd fail-closed & post-build SIGABRT/SIGSEGV ----------
 
 def test_generic_build_cmd_failure_skips_test_cmd_and_returns_incomplete(tmp_path):
+    assert "build_cmd" in inspect.signature(generic_observer.observe).parameters
     sentinel = tmp_path / "test_ran.txt"
     r = generic_observer.observe(
         tmp_path,
@@ -246,6 +254,7 @@ def test_generic_build_cmd_failure_skips_test_cmd_and_returns_incomplete(tmp_pat
 
 
 def test_generic_build_cmd_timeout_returns_incomplete(tmp_path):
+    assert "build_cmd" in inspect.signature(generic_observer.observe).parameters
     r = generic_observer.observe(
         tmp_path,
         "exit 0",
@@ -275,10 +284,11 @@ def test_generic_build_cmd_timeout_returns_incomplete(tmp_path):
     ("python3 -c 'import os, signal; os.kill(os.getpid(), signal.SIGTERM)'", True, "incomplete"),
 ])
 def test_generic_post_build_signal_classification(tmp_path, cmd, with_build, want):
-    r = generic_observer.observe(
-        tmp_path, cmd, timeout=30,
-        build_cmd="true" if with_build else None,
-    )
+    if with_build:
+        assert "build_cmd" in inspect.signature(generic_observer.observe).parameters
+        r = generic_observer.observe(tmp_path, cmd, timeout=30, build_cmd="true")
+    else:
+        r = generic_observer.observe(tmp_path, cmd, timeout=30)
     assert r.outcome == want
 
 
@@ -436,6 +446,8 @@ def test_crlf_mutant_preserves_exact_line_endings(make_repo, run_cli, fake_llm):
 # ---------- JUnit observer (--runner junit) ----------
 
 def test_junit_observer_unit_cases(tmp_path):
+    assert importlib.util.find_spec("mark_skeptic.junit_observer") is not None
+    junit_observer = importlib.import_module("mark_skeptic.junit_observer")
     ok_xml = b'<testsuite name="math" tests="2" failures="0" errors="0" skipped="0"><testcase name="a"/><testcase name="b"/></testsuite>'
     fail_xml = b'<testsuite name="math" tests="2" failures="1" errors="0" skipped="0"><testcase name="a"><failure message="bad"/></testcase><testcase name="b"/></testsuite>'
     err_xml = b'<testsuite name="math" tests="1" failures="0" errors="1" skipped="0"><testcase name="a"><error message="boom"/></testcase></testsuite>'
@@ -528,6 +540,8 @@ def test_junit_observer_env_var_and_cli_end_to_end(make_repo, run_cli, fake_llm,
 # ---------- TAP observer (--runner tap) ----------
 
 def test_tap_observer_strict_parsing():
+    assert importlib.util.find_spec("mark_skeptic.tap_observer") is not None
+    tap_observer = importlib.import_module("mark_skeptic.tap_observer")
     tap13 = "TAP version 13\n1..2\nok 1 - adds\nok 2 - subs\n"
     r13 = tap_observer.classify_tap(0, tap13)
     assert r13.ok and r13.cases == frozenset({"adds", "subs"})
@@ -691,6 +705,7 @@ def test_mutant_workers_rejects_out_of_range_with_exit_3(bad_workers):
 
 
 def test_mutant_workers_bounds_and_end_to_end(make_repo, run_cli, fake_llm):
+    assert "--mutant-workers" in cli.build_parser().format_help()
     args = cli.build_parser().parse_args(["--base", "HEAD", "--mutant-workers", "16"])
     assert args.mutant_workers == 16
     args_def = cli.build_parser().parse_args(["--base", "HEAD"])
@@ -719,6 +734,7 @@ def test_mutant_workers_bounds_and_end_to_end(make_repo, run_cli, fake_llm):
 # ---------- Gate build_cmd failure ----------
 
 def test_gate_build_cmd_failure_and_timeout(tmp_path):
+    assert "build_cmd" in inspect.signature(gate.run_gate).parameters
     g1 = gate.run_gate(tmp_path, "exit 0", build_cmd="exit 2", runner="generic")
     assert not g1.passed and "gate build failed" in g1.detail
     g2 = gate.run_gate(tmp_path, "exit 0", build_cmd="sleep 5", build_timeout=0.2, runner="generic")
