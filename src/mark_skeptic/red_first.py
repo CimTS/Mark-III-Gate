@@ -21,9 +21,55 @@ _NOISE_RE = re.compile(
 )
 _PRIMARY_ERR_RE = re.compile(
     r"SCRIPT ERROR:|ImportError:|ModuleNotFoundError:|AttributeError:|NameError:"
-    r"|SyntaxError:|TypeError:|ReferenceError:|error CS\d+:|error\[E\d+\]:"
+    r"|SyntaxError:|TypeError:|ReferenceError:|Error \[ERR_[A-Z_]+\]:|Cannot find (?:module|package)"
+    r"|error CS\d+:|error\[E\d+\]:"
 )
 _FALLBACK_ERR_RE = re.compile(r"\b(?:ERROR:|Error:|FAILED:|cannot find\b|undefined:)")
+
+
+def _first_error_line(raw: str) -> str:
+    for line in raw.splitlines():
+        text = " ".join(line.split())
+        if text and text not in ("|-", "|", ">-", ">"):
+            return text
+    return ""
+
+
+def _tap_error_hint(clean: str) -> str:
+    """Extract a 1-line non-assertion error cause from Node TAP v13 output, or '' if none."""
+    first = next((ln.strip() for ln in clean.splitlines() if ln.strip()), "")
+    if first != "TAP version 13":
+        return ""
+    from mark_skeptic import node_observer
+    parsed = node_observer.parse_tap(clean)
+    if parsed is None:
+        return ""
+    points, _summary = parsed
+    fallback = ""
+    for p in node_observer._leaves(points):
+        if p.ok or p.directive in ("SKIP", "TODO"):
+            continue
+        name = p.fields.get("name", "").strip()
+        code = p.fields.get("code", "").strip()
+        if name == "AssertionError" or code == "ERR_ASSERTION":
+            continue
+        err = _first_error_line(p.fields.get("error", ""))
+        if err == "test failed":
+            err = ""
+        if name and err:
+            cause = f"{name}: {err}"
+        elif name:
+            cause = name
+        elif err:
+            cause = err
+        else:
+            continue
+        if (node_observer._LOAD_ERRORS.search(name) or node_observer._LOAD_ERRORS.search(code)
+                or node_observer._LOAD_ERRORS.search(err)):
+            return cause
+        if not fallback:
+            fallback = cause
+    return fallback
 
 
 def _reverted_error_hint(out: str, limit: int = 180) -> str:
@@ -31,18 +77,20 @@ def _reverted_error_hint(out: str, limit: int = 180) -> str:
     if not out:
         return ""
     clean = _ANSI_RE.sub("", out)
-    fallback = ""
-    for raw in clean.splitlines():
-        line = " ".join(raw.split())
-        if not line or _NOISE_RE.search(line):
-            continue
-        if _PRIMARY_ERR_RE.search(line):
-            chosen = line
-            break
-        if not fallback and _FALLBACK_ERR_RE.search(line):
-            fallback = line
-    else:
-        chosen = fallback
+    chosen = _tap_error_hint(clean)
+    if not chosen:
+        fallback = ""
+        for raw in clean.splitlines():
+            line = " ".join(raw.split())
+            if not line or _NOISE_RE.search(line):
+                continue
+            if _PRIMARY_ERR_RE.search(line):
+                chosen = line
+                break
+            if not fallback and _FALLBACK_ERR_RE.search(line):
+                fallback = line
+        else:
+            chosen = fallback
     if not chosen:
         return ""
     chosen = _HOST_PATH_RE.sub("<path>", chosen)
