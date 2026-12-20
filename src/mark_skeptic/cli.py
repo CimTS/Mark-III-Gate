@@ -65,6 +65,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"mark-skeptic {__version__} ({DISPLAY_NAME})")
     c = p.add_argument_group("candidate")
     c.add_argument("--repo", default=".", help="local git repository to verify (read only; default: .)")
+    c.add_argument("--deps-repo", default=None, metavar="DIR",
+                   help="optional source repository root to expose untracked node_modules from "
+                        "when --repo is an isolated worktree without dependencies")
     c.add_argument("--base", required=True, help="base commit/ref the candidate applies to")
     src = c.add_mutually_exclusive_group()
     src.add_argument("--head", help="candidate commit/ref; verifies the base..head diff (default: HEAD)")
@@ -411,7 +414,8 @@ def default_test_cmd(work: Path, changed, python: str, *, test_globs: tuple[str,
 
 def pipeline(args, root: Path) -> Evidence:
     head = None if args.patch else (args.head or "HEAD")
-    work, ident = sandbox.prepare(args.repo, args.base, root, head=head, patch=args.patch)
+    work, ident = sandbox.prepare(args.repo, args.base, root, head=head, patch=args.patch,
+                                  deps_repo=args.deps_repo)
     allow = args.allow_deterministic_only
     want_llm = not args.no_llm and bool(args.llm_url)
     llm_status = LlmStatus(want_llm, args.llm_api, args.llm_model or "")

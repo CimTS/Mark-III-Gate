@@ -192,7 +192,7 @@ def _apply_file(work: Path, patch: Path) -> str:
 
 
 def prepare(repo: str | Path, base: str, root: Path, *, head: str | None = None,
-            patch: str | Path | None = None) -> tuple[Path, IdentityResult]:
+            patch: str | Path | None = None, deps_repo: str | Path | None = None) -> tuple[Path, IdentityResult]:
     """Clone repo into root/repo at base and apply the candidate (head range or patch file)."""
     work = root / "repo"
 
@@ -204,6 +204,11 @@ def prepare(repo: str | Path, base: str, root: Path, *, head: str | None = None,
     src = Path(repo).expanduser()
     if not src.is_dir() or not git(src, "rev-parse", "--git-dir").ok:
         return fail("repository is not a readable git work tree")
+    deps_src = src
+    if deps_repo is not None:
+        deps_src = Path(deps_repo).expanduser()
+        if not deps_src.is_dir():
+            return fail("deps-repo is not a readable directory")
     base_sha = resolve(src, base)
     if base_sha is None:
         return fail(f"base {base!r} is not a commit in the repository")
@@ -259,5 +264,5 @@ def prepare(repo: str | Path, base: str, root: Path, *, head: str | None = None,
         # The reviewed tree must be byte-identical to the claimed head.
         return work, IdentityResult(False, base_sha, head_sha, tree, changed,
                                     f"applied tree {tree} != head tree {expected_tree or 'unknown'}")
-    expose_node_modules(src, work)
+    expose_node_modules(deps_src, work)
     return work, IdentityResult(True, base_sha, head_sha or applied, tree, changed)
