@@ -7,6 +7,7 @@ from pathlib import Path
 from mark_skeptic.evidence import observe
 from mark_skeptic.models import RedFirstResult
 from mark_skeptic.proc import git
+from mark_skeptic.sandbox import clean_excludes, with_node_bin_path
 from mark_skeptic.scope import is_test_file
 
 TEST_TIMEOUT = 600
@@ -64,13 +65,14 @@ def revert_fix(work: Path, base: str, changed, *, multilang: bool = False,
 
 def restore(work: Path) -> None:
     git(work, "reset", "--hard", "--quiet", "HEAD")
-    git(work, "clean", "-fdxq")
+    git(work, "clean", "-fdxq", *clean_excludes(work))
 
 
 def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float = TEST_TIMEOUT,
               runner: str = "pytest", build_cmd: str | None = None,
               build_timeout: float | None = None, junit_dir: str | None = None,
               nunit_xml: str | None = None):
+    env = with_node_bin_path(work, env)
     if runner == "generic":
         from mark_skeptic import generic_observer
         return generic_observer.observe(work, test_cmd, timeout, env, changed=changed,

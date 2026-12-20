@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from mark_skeptic.models import IdentityResult
@@ -19,6 +20,9 @@ CLONE_TIMEOUT = 600
 MAX_DETAIL = 300
 # A fixed date keeps scratch commit ids reproducible for the same candidate.
 FIXED_DATE = "2000-01-01T00:00:00+00:00"
+_NODE_MODULES = "node_modules"
+_LINKED_MANIFEST = "mark-skeptic-node-modules"
+_GIT_PATTERN_SPECIAL = re.compile(r"([\\*?\[\]])")
 
 
 def make_root(tmp_root: str | Path | None = None) -> Path:
@@ -28,7 +32,128 @@ def make_root(tmp_root: str | Path | None = None) -> Path:
 
 
 def remove_root(root: Path) -> None:
+    unlink_node_modules(root / "repo")
     shutil.rmtree(root, ignore_errors=True)
+
+
+def _escape_git_pattern(rel_posix: str) -> str:
+    return "/" + _GIT_PATTERN_SPECIAL.sub(r"\\\1", rel_posix)
+
+
+def _safe_node_modules_target(src_real: Path, rel: Path) -> Path | None:
+    src_dir = src_real / rel
+    src_nm = src_dir / _NODE_MODULES
+    if not os.path.lexists(src_nm):
+        return None
+    try:
+        parent_real = src_dir.resolve(strict=True)
+        target_real = src_nm.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not target_real.is_dir():
+        return None
+    if not parent_real.is_relative_to(src_real) or not target_real.is_relative_to(src_real):
+        return None
+    if parent_real.is_relative_to(target_real):
+        return None
+    return target_real
+
+
+def _record_linked_node_modules(work: Path, linked: Sequence[str]) -> None:
+    git_dir = work / ".git"
+    if not git_dir.is_dir():
+        return
+    (git_dir / _LINKED_MANIFEST).write_text("\n".join(linked) + "\n", encoding="utf-8")
+    exclude = git_dir / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    existing_lines = set(existing.splitlines())
+    additions = [p for p in (_escape_git_pattern(rel) for rel in linked) if p not in existing_lines]
+    if additions:
+        sep = "" if not existing or existing.endswith("\n") else "\n"
+        exclude.write_text(existing + sep + "\n".join(additions) + "\n", encoding="utf-8")
+
+
+def expose_node_modules(src: Path, work: Path) -> tuple[str, ...]:
+    """Symlink untracked/gitignored node_modules from src into matching dirs of work and hide from git."""
+    src_real = src.resolve()
+    linked: list[str] = []
+    for dirpath, dirnames, _ in os.walk(work, followlinks=False):
+        cur = Path(dirpath)
+        rel = cur.relative_to(work)
+        dst = cur / _NODE_MODULES
+        if not os.path.lexists(dst):
+            target = _safe_node_modules_target(src_real, rel)
+            if target is not None:
+                dst.symlink_to(target, target_is_directory=True)
+                linked.append((rel / _NODE_MODULES).as_posix())
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in (".git", _NODE_MODULES) and not (cur / d).is_symlink()
+        )
+    if linked:
+        _record_linked_node_modules(work, linked)
+    return tuple(linked)
+
+
+def linked_node_modules(work: Path) -> tuple[str, ...]:
+    """Return repo-relative POSIX paths of node_modules symlinks created in work."""
+    manifest = work / ".git" / _LINKED_MANIFEST
+    if not manifest.is_file():
+        return ()
+    return tuple(line for line in manifest.read_text(encoding="utf-8").splitlines() if line)
+
+
+def clean_excludes(work: Path) -> tuple[str, ...]:
+    """Return git clean '-e <pattern>' args preserving linked node_modules symlinks."""
+    args: list[str] = []
+    for rel in linked_node_modules(work):
+        args.extend(("-e", _escape_git_pattern(rel)))
+    return tuple(args)
+
+
+def unlink_node_modules(tree: Path, linked: Iterable[str] | None = None) -> None:
+    """Unlink only linked node_modules symlinks inside tree; never remove real dirs."""
+    rels = linked_node_modules(tree) if linked is None else linked
+    for rel in rels:
+        link = tree / rel
+        if link.is_symlink():
+            link.unlink(missing_ok=True)
+
+
+def node_bin_dirs(work: Path) -> tuple[Path, ...]:
+    """Return existing node_modules/.bin dirs in work (shallowest first, then POSIX path)."""
+    work_path = Path(work)
+    if not work_path.is_dir():
+        return ()
+    found: list[tuple[int, str, Path]] = []
+    for dirpath, dirnames, _ in os.walk(work_path, followlinks=False):
+        cur = Path(dirpath)
+        nm_bin = cur / _NODE_MODULES / ".bin"
+        if nm_bin.is_dir():
+            rel = cur.relative_to(work_path)
+            found.append((len(rel.parts), rel.as_posix(), nm_bin))
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in (".git", _NODE_MODULES) and not (cur / d).is_symlink()
+        )
+    found.sort(key=lambda item: (item[0], item[1]))
+    return tuple(item[2] for item in found)
+
+
+def with_node_bin_path(work: Path, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Prepend existing work node_modules/.bin dirs to PATH without duplicating entries."""
+    merged = dict(os.environ if env is None else env)
+    bins = node_bin_dirs(work)
+    if not bins:
+        return merged
+    existing = [p for p in merged.get("PATH", "").split(os.pathsep) if p]
+    seen = set(existing)
+    additions = [str(b) for b in bins if str(b) not in seen]
+    if not additions:
+        return merged
+    merged["PATH"] = os.pathsep.join([*additions, *existing])
+    return merged
 
 
 def resolve(repo: str | Path, rev: str) -> str | None:
@@ -134,4 +259,5 @@ def prepare(repo: str | Path, base: str, root: Path, *, head: str | None = None,
         # The reviewed tree must be byte-identical to the claimed head.
         return work, IdentityResult(False, base_sha, head_sha, tree, changed,
                                     f"applied tree {tree} != head tree {expected_tree or 'unknown'}")
+    expose_node_modules(src, work)
     return work, IdentityResult(True, base_sha, head_sha or applied, tree, changed)

@@ -11,6 +11,7 @@ from mark_skeptic.generic_observer import run_build
 from mark_skeptic.models import GateResult
 from mark_skeptic.proc import run
 from mark_skeptic.red_first import _reverted_error_hint
+from mark_skeptic.sandbox import with_node_bin_path
 
 GATE_TIMEOUT = 900
 PASSED_RE = re.compile(r"\b(\d+) passed\b")
@@ -97,7 +98,7 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
     """Run gate_cmd in the scratch tree. Output stays out of the report so verdicts are reproducible."""
     tmp = work.parent / "gate-tmp"
     tmp.mkdir(exist_ok=True)
-    base_env = {**os.environ, "TMPDIR": str(tmp), "PYTHONDONTWRITEBYTECODE": "1"}
+    base_env = with_node_bin_path(work, {**os.environ, "TMPDIR": str(tmp), "PYTHONDONTWRITEBYTECODE": "1"})
     try:
         if build_cmd and build_cmd.strip():
             btimeout = timeout if build_timeout is None else build_timeout

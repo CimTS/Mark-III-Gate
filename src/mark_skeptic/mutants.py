@@ -21,6 +21,7 @@ from threading import Lock
 from mark_skeptic.models import MAX_MUTANTS, MutantResult, MutantSpec
 from mark_skeptic.proc import git
 from mark_skeptic.red_first import TEST_TIMEOUT, run_tests
+from mark_skeptic.sandbox import linked_node_modules, unlink_node_modules
 from mark_skeptic.scope import is_lockfile, is_test_file
 
 MAX_WORKERS = 4
@@ -484,16 +485,22 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, 
     return ""
 
 
+def _clean_slot(path: Path, linked: tuple[str, ...]) -> None:
+    unlink_node_modules(path, linked)
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str, original,
              timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
              build_timeout: float | None = None, junit_dir: str | None = None,
              nunit_xml: str | None = None) -> MutantResult:
     copy = scratch / f"slot-{slot}"
     slot_tmp = scratch / f"slot-{slot}-tmp"
+    linked = linked_node_modules(work)
     try:
-        shutil.rmtree(copy, ignore_errors=True)
+        _clean_slot(copy, linked)
         shutil.rmtree(slot_tmp, ignore_errors=True)
-        shutil.copytree(work, copy, ignore=_COPY_IGNORE)
+        shutil.copytree(work, copy, symlinks=True, ignore=_COPY_IGNORE)
         slot_tmp.mkdir()
         target = copy / spec.path
         mutated = target.read_bytes().decode("utf-8").replace(spec.old, spec.new, 1)
@@ -519,7 +526,7 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
     except (OSError, UnicodeDecodeError) as exc:
         return MutantResult(spec, "error", f"{type(exc).__name__}")
     finally:
-        shutil.rmtree(copy, ignore_errors=True)
+        _clean_slot(copy, linked)
         shutil.rmtree(slot_tmp, ignore_errors=True)
 
 
@@ -559,6 +566,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
     scratch.mkdir(parents=True, exist_ok=True)
     control = scratch / "unmodified"
     control_tmp = scratch / "unmodified-tmp"
+    linked = linked_node_modules(work)
     lock = Lock()
     cases = None
 
@@ -568,9 +576,9 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
         with lock:
             if cases is None:
                 try:
-                    shutil.rmtree(control, ignore_errors=True)
+                    _clean_slot(control, linked)
                     shutil.rmtree(control_tmp, ignore_errors=True)
-                    shutil.copytree(work, control, ignore=_COPY_IGNORE)
+                    shutil.copytree(work, control, symlinks=True, ignore=_COPY_IGNORE)
                     control_tmp.mkdir()
                     run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control_tmp)},
                                     timeout=timeout, runner=runner, build_cmd=build_cmd,
@@ -578,7 +586,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
                                     nunit_xml=nunit_xml)
                     cases = run.cases if run.ok else frozenset()
                 finally:
-                    shutil.rmtree(control, ignore_errors=True)
+                    _clean_slot(control, linked)
                     shutil.rmtree(control_tmp, ignore_errors=True)
             return cases
 
