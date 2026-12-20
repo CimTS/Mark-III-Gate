@@ -137,7 +137,7 @@ def readonly_node_modules_argv(
     targets = linked_node_modules_targets(work)
     if not targets:
         return None
-    bwrap = bwrap_bin if bwrap_bin is not None else shutil.which("bwrap")
+    bwrap = bwrap_bin if bwrap_bin is not None else (shutil.which("bwrap") or "")
     if not bwrap:
         return None
     argv: list[str] = [bwrap, "--die-with-parent", "--dev-bind", "/", "/"]
