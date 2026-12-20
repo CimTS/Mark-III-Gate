@@ -8,7 +8,9 @@ import argparse
 import os
 import shlex
 import shutil
+import signal
 import sys
+import threading
 from pathlib import Path, PurePosixPath
 
 from mark_skeptic import DISPLAY_NAME, __version__, gate, llm, mutants, preflight, red_first, sandbox, scope
@@ -532,11 +534,19 @@ def main(argv=None) -> int:
         ev = Evidence(IdentityResult(False, infra=True), error=f"preflight: {blocked}")
     else:
         root = sandbox.make_root(tmp_root)
+        prev_sigterm = None
+        in_main = threading.current_thread() is threading.main_thread()
+        if in_main:
+            def _handle_sigterm(_signum, _frame):
+                raise SystemExit(128 + signal.SIGTERM)
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
         try:
             ev = pipeline(args, root)
         except (OSError, ValueError, RuntimeError) as exc:
             ev = Evidence(IdentityResult(False, infra=True), error=f"infrastructure: {type(exc).__name__}")
         finally:
+            if in_main and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
             if args.keep_scratch:
                 print(f"scratch kept: {root}", file=sys.stderr)
             else:

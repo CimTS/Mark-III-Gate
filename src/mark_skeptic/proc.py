@@ -29,8 +29,17 @@ class Proc:
 
 def run(cmd: Sequence[str], cwd, timeout: float, env: Mapping[str, str] | None = None,
         *, pass_fds: tuple[int, ...] = ()) -> Proc:
+    exec_cmd: Sequence[str] = cmd
+    if cmd and cmd[0] != "git" and cwd is not None:
+        cwd_path = Path(cwd)
+        if (cwd_path / ".git" / "mark-skeptic-node-modules").is_file():
+            from mark_skeptic.sandbox import readonly_node_modules_argv
+            wrapped = readonly_node_modules_argv(cwd_path, cmd)
+            if wrapped is None:
+                return Proc(127, "mark-skeptic: read-only node_modules isolation unavailable (bwrap missing or broken link)")
+            exec_cmd = wrapped
     try:
-        p = subprocess.run(list(cmd), check=False, cwd=cwd, env=None if env is None else dict(env),
+        p = subprocess.run(list(exec_cmd), check=False, cwd=cwd, env=None if env is None else dict(env),
                            pass_fds=pass_fds, capture_output=True, text=True, errors="replace",
                            timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as exc:

@@ -104,6 +104,51 @@ def linked_node_modules(work: Path) -> tuple[str, ...]:
     return tuple(line for line in manifest.read_text(encoding="utf-8").splitlines() if line)
 
 
+def linked_node_modules_targets(work: Path) -> tuple[Path, ...]:
+    """Return unique resolved target directories for linked node_modules symlinks in work."""
+    targets: set[Path] = set()
+    for rel in linked_node_modules(work):
+        link = work / rel
+        if not link.is_symlink():
+            continue
+        try:
+            resolved = link.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if resolved.is_dir():
+            targets.add(resolved)
+    return tuple(sorted(targets))
+
+
+def readonly_node_modules_argv(
+    work: Path,
+    cmd: Sequence[str],
+    *,
+    bwrap_bin: str | None = None,
+) -> list[str] | None:
+    """Wrap cmd in a bubblewrap mount namespace with linked node_modules read-only.
+
+    Returns list(cmd) unchanged when work has no linked node_modules.
+    Returns None (fail closed) if linked node_modules exist but read-only isolation
+    cannot be established (missing bwrap or broken symlink target).
+    """
+    if not linked_node_modules(work):
+        return list(cmd)
+    targets = linked_node_modules_targets(work)
+    if not targets:
+        return None
+    bwrap = bwrap_bin if bwrap_bin is not None else shutil.which("bwrap")
+    if not bwrap:
+        return None
+    argv: list[str] = [bwrap, "--die-with-parent", "--dev-bind", "/", "/"]
+    for target in targets:
+        t = str(target)
+        argv.extend(("--ro-bind", t, t))
+    argv.append("--")
+    argv.extend(cmd)
+    return argv
+
+
 def clean_excludes(work: Path) -> tuple[str, ...]:
     """Return git clean '-e <pattern>' args preserving linked node_modules symlinks."""
     args: list[str] = []
