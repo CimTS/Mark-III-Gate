@@ -13,7 +13,18 @@ import sys
 import threading
 from pathlib import Path, PurePosixPath
 
-from mark_skeptic import DISPLAY_NAME, __version__, gate, llm, mutants, preflight, red_first, sandbox, scope
+from mark_skeptic import (
+    DISPLAY_NAME,
+    __version__,
+    gate,
+    llm,
+    mutants,
+    preflight,
+    red_first,
+    sandbox,
+    scope,
+    source_hygiene,
+)
 from mark_skeptic.evidence import DEFAULT_PYTHON
 from mark_skeptic.models import EXIT_CODES, Evidence, GateResult, IdentityResult, LlmStatus, RedFirstResult, Report
 from mark_skeptic.report import report_name, write_report
@@ -427,6 +438,7 @@ def pipeline(args, root: Path) -> Evidence:
     if sc.stray:
         return Evidence(ident, sc, llm=llm_status, allow_deterministic_only=allow)
     test_globs = tuple(args.test_globs)
+    hygiene = source_hygiene.check(work, ident.changed, test_globs=test_globs)
     build_timeout = args.build_timeout if args.build_timeout is not None else args.test_timeout
     runner = select_runner(args.runner, ident.changed, args.test_cmd, work=work,
                            junit_dir=args.junit_dir, nunit_xml=args.nunit_xml)
@@ -515,7 +527,7 @@ def pipeline(args, root: Path) -> Evidence:
                                         mutant_workers=args.mutant_workers)
         except llm.LlmError as exc:
             llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code, detail=exc.detail)
-    return Evidence(ident, sc, gate_res, red, found, llm_status, allow)
+    return Evidence(ident, sc, gate_res, red, found, llm_status, allow, hygiene=hygiene)
 
 
 def main(argv=None) -> int:

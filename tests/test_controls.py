@@ -158,11 +158,11 @@ def test_surviving_mutant_is_weak(make_repo, run_cli, fake_llm):
     fixed = "def add(a, b):\n    total = a + b\n    return total\n"
     repo, base, head = make_repo({"calc.py": BASE_CALC, "tests/__init__.py": ""},
                                  {"calc.py": fixed, "tests/test_calc.py": GOOD_TEST})
-    fake_llm.mutants = [{"path": "calc.py", "old": "a + b", "new": "b + a"},
+    fake_llm.mutants = [{"path": "calc.py", "old": fixed, "new": fixed.replace("a + b", "b + a")},
                         {"path": "calc.py", "old": "a + b", "new": "a * b"}]
     rc, out, report = run_cli(repo, base, "--llm-url", fake_llm.url, "--llm-model", "fake", head=head)
     assert rc == 1, out
-    assert "mutant m1 survived" in report
+    assert "mutant m1 survived (calc.py:2)" in report
     assert "Mutants: 1/2 killed" in report
 
 

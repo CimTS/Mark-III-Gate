@@ -61,6 +61,7 @@ class MutantResult:
     spec: MutantSpec
     status: str  # killed | survived | error (unresolved after rerun) | trivial | invalid
     detail: str = ""
+    line: int | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class Evidence:
     llm: LlmStatus = LlmStatus(False)
     allow_deterministic_only: bool = False
     error: str = ""  # preflight / infrastructure failure
+    hygiene: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

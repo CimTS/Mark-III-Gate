@@ -23,7 +23,9 @@ first, so compile errors are never mistaken for test failures.
    applied tree must equal the head tree byte for byte) or a `--patch` file. Your repo is only read.
 2. **Strict scope.** With `--allowed-files` / `--allowed-globs`, any change outside the declared
    scope is `SUSPICIOUS`. The gate stops before running candidate tests or sending the diff to an LLM.
-3. **Red-first.** Every changed production file is reverted to base and the targeted
+3. **Test hygiene.** [Source assertions](#source-assertions) against changed runtime code
+   count as weak evidence even if they make a reverted fix fail or kill every mutant.
+4. **Red-first.** Every changed production file is reverted to base and the targeted
    tests run under the observer of the selected runner (see [Test runners](#test-runners)). They must
    fail behaviorally. For `pytest`, that means a verified `assert` in the test body
    (checked against the test module's AST) or an exception raised from a changed production file.
@@ -33,14 +35,14 @@ first, so compile errors are never mistaken for test failures.
    Between revisions the scratch tree is restored with `git reset --hard` and
    `git clean -fdxq`, which also removes ignored build artifacts (object files, `build/`,
    `target/`, ...), so stale binaries cannot leak from one run into the next.
-4. **Full-suite gate.** `--gate-cmd` on the patched tree, with an optional `--baseline-count`
+5. **Full-suite gate.** `--gate-cmd` on the patched tree, with an optional `--baseline-count`
    floor so silently dropped tests cannot pass. The default gate follows the runner:
    `<python> -m pytest -q -p no:cacheprovider` for `pytest`, `node --test` for `node`,
    Gradle (`./gradlew test --rerun-tasks`) or Maven (`./mvnw test`) for `java`, and the
    `--test-cmd` itself for `generic`, `junit` and `tap`. For `java` and `junit`, the gate
    validates fresh JUnit XML and derives `--baseline-count` from executed passing test
    cases; for `tap`, from executed passing TAP points.
-5. **Bounded mutation testing (optional).** An LLM proposes at most 12 single-edit mutants
+6. **Bounded mutation testing (optional).** An LLM proposes at most 12 single-edit mutants
    (`--max-mutants N`); for small diffs the cap is scaled down to the number of changed
    production lines (see **Mutant budget** under
    [Multi-language mutation testing](#multi-language-mutation-testing)). Each is
@@ -48,11 +50,46 @@ first, so compile errors are never mistaken for test failures.
    lines, whole-line insertions adjacent to them, still syntactically valid where checkable,
    not comment-only or whitespace-only), applied in an isolated copy, and run against the
    targeted tests. Any surviving or non-compiling/errored mutant makes the verdict `WEAK`.
-6. **Deterministic report.** Markdown with no timestamps, paths or raw logs, plus a
+7. **Deterministic report.** Markdown with no timestamps, paths or raw logs, plus a
    `.sha256` sidecar. Same evidence, same bytes.
 
 Preflight fails fast (exit 3) when the scratch filesystem is at least 80% full, and waits up to
 `--preflight-wait` seconds (default 180, polling every 5) for competing `pytest`/`tox`/`nox` runs.
+
+### Source assertions
+
+After identity and scope checks, Mark inspects added or modified test files in the scratch
+tree before running the candidate. It uses the multi-language test names and directories
+or your explicit `--test-globs`. A finding requires **both** a read of a changed runtime
+file and an assertion on the raw text. It reports the assertion's test path and line as
+`test hygiene: source-inspection assertion in tests/test_route.py:12`. This yields
+`WEAK` so the author can replace the assertion with a behavioral check. A scope or
+identity veto still takes precedence. Every surviving mutant still blocks `REAL`.
+
+- Python AST analysis follows simple assignments, imports and aliases. It recognizes
+  `inspect.getsource`, and reads via `open` or `Path.read_text` of a module's `__file__`,
+  `inspect.getsourcefile` result or a repository path. Module names come from changed
+  `.py` paths, with an optional `src/` prefix. Literal imports through `importlib` and
+  explicit file locations also work. Triggers include literal `in` and `not in`, literal
+  `re.search`, `re.match` or `re.fullmatch` in assertions, and the corresponding
+  `unittest` membership and regex assertions.
+- JavaScript and TypeScript checks cover `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`,
+  `.cts` and `.tsx`. Lexical rules link `readFileSync` or `readFile` (including callback
+  data) to direct string or regex checks such as `assert.ok(src.includes("token"))`,
+  `assert.match(src, /token/)` and `expect(src).toContain("token")`. Paths can be literal,
+  relative to the test, or built with `new URL` or `path.join` / `resolve` and `__dirname`.
+- Only regular changed files of those runtime types qualify. Tests, symlinks,
+  `fixtures/`, `__fixtures__/`, `setup.py`, `sw.js` and `service-worker.js` are excluded.
+  Unchanged files, HTML, CSS, JSON, documentation and assertions on computed digests
+  are outside this check. Literal path audits are exempt for test stems `static_audit`,
+  `repo_hygiene`, `packaging`, `manifest`, `schema` and `service_worker` (strip `test_`,
+  `_test`, `.test` or `.spec` and treat hyphens as underscores). Python module
+  introspection still counts in those tests.
+
+The check does not execute imports or infer arbitrary helper calls, dynamic paths or
+cross-function data flow. If a mutant survives, check the reported production line.
+When an adjacent guard already enforces the same outcome, remove the redundant branch
+if behavior is preserved and rerun verification.
 
 ## Quickstart
 

@@ -503,14 +503,18 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
         shutil.copytree(work, copy, symlinks=True, ignore=_COPY_IGNORE)
         slot_tmp.mkdir()
         target = copy / spec.path
-        mutated = target.read_bytes().decode("utf-8").replace(spec.old, spec.new, 1)
+        text = target.read_bytes().decode("utf-8")
+        mutated = text.replace(spec.old, spec.new, 1)
         target.write_bytes(mutated.encode("utf-8"))
         proc = run_tests(copy, test_cmd, {**os.environ, "TMPDIR": str(slot_tmp)},
                          changed=(spec.path,), timeout=timeout, runner=runner,
                          build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
                          nunit_xml=nunit_xml)
         if proc.ok:
-            return MutantResult(spec, "survived")
+            # The unique snippet may include unchanged context before the actual edit.
+            prefix = os.path.commonprefix((spec.old, spec.new))
+            line = text.count("\n", 0, text.index(spec.old) + len(prefix)) + 1
+            return MutantResult(spec, "survived", line=line)
         # "callfail": rc == 1, no collection/deselection problems, every case passed setup and
         # teardown, and every failing call was a non-import, non-syntax exception raised from
         # test code (or a post-build fatal crash signal in generic_observer). Anything else

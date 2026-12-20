@@ -116,7 +116,7 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     if suspicious:
         return "SUSPICIOUS", tuple(suspicious), tuple(notes)
 
-    weak: list[str] = []
+    weak = list(ev.hygiene)
     gate = ev.gate
     if gate is None or not gate.ran:
         notes.append("full-suite gate skipped (--no-gate)")
@@ -136,7 +136,7 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
             weak.append(one_line(red.detail) or "targeted tests do not pass on the patched tree")
     if llm.requested and not llm.error and not llm.skipped:
         weak += [
-            f"mutant {m.spec.id} {m.status} ({m.spec.path}): "
+            f"mutant {m.spec.id} {m.status} ({m.spec.path}{f':{m.line}' if m.line else ''}): "
             f"{one_line(m.detail)[:80] if m.detail else delta_summary(m.spec.old, m.spec.new, width=80)}"
             for m in ev.mutants if m.status in ("survived", "error")
         ]

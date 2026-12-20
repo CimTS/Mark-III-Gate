@@ -88,6 +88,8 @@ def mutant_prompt(max_items: int = MAX_MUTANTS) -> str:
         "- comment-only, formatting, or whitespace-only edits;\n"
         "- redundant guards, no-op early returns, or equivalent path/string-joining/formatting idioms "
         '(e.g. path_join(b) vs a + "/" + b, % vs format, trim_suffix);\n'
+        "- guard sub-clauses when the immediately following check enforces the same condition with an identical "
+        'return value, status or exception (e.g. sub.endswith("/") then any(not p for p in sub.split("/")));\n'
         "- mutations to dead or unreachable fallback branches;\n"
         "- changes to default initializers that are unconditionally overwritten before first read.\n"
         "Answer with JSON only, matching this schema: " + json.dumps(schema) + "\n\nDIFF:\n"
