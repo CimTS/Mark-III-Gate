@@ -345,9 +345,12 @@ def is_trivial(spec: MutantSpec) -> bool:
 
 def touched_lines(work: Path, base: str, path: str) -> frozenset[int]:
     """Post-patch line numbers the patch added or changed in path (a deletion marks its neighbours)."""
-    d = git(work, "diff", "-U0", "--no-renames", "--no-ext-diff", base, "HEAD", "--", path)
+    d = git(work, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv",
+            base, "HEAD", "--", f":(literal){path}")
+    if not d.ok:
+        raise RuntimeError("cannot determine patch-touched lines")
     lines: set[int] = set()
-    for start, count in _HUNK.findall(d.out if d.ok else ""):
+    for start, count in _HUNK.findall(d.out):
         s, n = int(start), 1 if count == "" else int(count)
         lines.update(range(s, s + n) if n else (s, s + 1))
     return frozenset(lines)
@@ -465,9 +468,11 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, 
         text = data.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return "file unreadable"
-    n = text.count(spec.old)
-    if n != 1:
-        return f"'old' text occurs {n} times in {spec.path}, need exactly 1"
+    # str.count skips overlapping matches. Both ends must find the same occurrence.
+    first = text.find(spec.old)
+    if first < 0 or first != text.rfind(spec.old):
+        count = "0" if first < 0 else "multiple"
+        return f"'old' text occurs {count} times in {spec.path}, need exactly 1"
     why = edit_scope(text, spec, frozenset(touched(spec.path)))
     if why:
         return why

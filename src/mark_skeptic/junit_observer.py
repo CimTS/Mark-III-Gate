@@ -88,9 +88,18 @@ def _parse_nonneg_int(val: str | None) -> int | None:
     if val is None:
         return None
     s = val.strip()
-    if not s or not s.isdigit():
+    if not s.isdecimal():
         return None
-    return int(s)
+    try:
+        return int(s)
+    except ValueError:
+        return None  # Exceeds the interpreter's integer conversion limit.
+
+
+def counts_match(element: ET.Element, **observed: int) -> bool:
+    """Check every supplied counter against observations at the same XML level."""
+    return all(key not in element.attrib or _parse_nonneg_int(element.get(key)) == value
+               for key, value in observed.items())
 
 
 def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]], *,
@@ -116,7 +125,7 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
             return invalid
         try:
             root = ET.fromstring(data)
-        except ET.ParseError:
+        except (ET.ParseError, LookupError, ValueError):
             return invalid
         if root.tag == "testsuite":
             suites = [root]
@@ -127,6 +136,8 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
         else:
             return invalid
 
+        # Each document can have a separate aggregate, even in a multi-file run.
+        prior_cases, prior_failures, prior_errors, prior_skips = len(all_cases), failed, errored, skipped
         for suite in suites:
             suite_name = (suite.attrib.get("name") or "").strip()
             tcs = [child for child in suite if child.tag == "testcase"]
@@ -145,6 +156,11 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
                 skipped_els = [c for c in tc if c.tag == "skipped"]
                 error_els = [c for c in tc if c.tag == "error"]
                 failure_els = [c for c in tc if c.tag == "failure"]
+                status = tc.get("status", "").strip().lower()
+                if status in ("timeout", "error", "aborted") or (status in ("fail", "failed") and not failure_els):
+                    return invalid
+                if status in ("skipped", "notrun", "disabled") and not skipped_els:
+                    return invalid
                 if skipped_els and (error_els or failure_els):
                     return invalid
                 if skipped_els:
@@ -164,12 +180,14 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
                     continue
                 passed += 1
 
-            for attr, actual in (("tests", len(tcs)), ("failures", suite_failures),
-                                 ("errors", suite_errors), ("skipped", suite_skipped)):
-                if attr in suite.attrib:
-                    declared = _parse_nonneg_int(suite.attrib.get(attr))
-                    if declared is None or declared != actual:
-                        return invalid
+            if not counts_match(suite, tests=len(tcs), failures=suite_failures,
+                                errors=suite_errors, skipped=suite_skipped):
+                return invalid
+        if root.tag == "testsuites" and not counts_match(
+            root, tests=len(all_cases) - prior_cases, failures=failed - prior_failures,
+            errors=errored - prior_errors, skipped=skipped - prior_skips,
+        ):
+            return invalid
 
     total = passed + failed + errored + skipped
     executed = passed + failed + errored

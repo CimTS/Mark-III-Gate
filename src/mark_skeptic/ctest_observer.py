@@ -26,7 +26,6 @@ _BAD_EXIT_CODES = frozenset({124, 126, 127})
 _MAX_VALID_EXIT = 125
 _CTEST_EXE_NAMES = frozenset({"ctest", "ctest.exe"})
 _SHELL_METACHARS = frozenset({"|", "&", ";", "<", ">", "\x60", "$", "(", ")", "\n"})
-_BAD_STATUSES = frozenset({"disabled", "notrun", "skipped"})
 _NON_BEHAVIORAL_FAILURE_RE = re.compile(
     r"\b(?:timeout|timed\s+out|segfault|sigsegv|sigabrt|sigfpe|sigill|sigbus|sigkill|sigterm"
     r"|illegal|numerical|bus\s+error|subprocess\s+killed|subprocess\s+aborted|aborted|exception|not\s+run|notrun|bad_alloc|signal"
@@ -106,7 +105,7 @@ def classify_ctest_xml(rc: int, out: str, xml_data: bytes, *, timed_out: bool = 
         return invalid
     try:
         root = ET.fromstring(xml_data)
-    except ET.ParseError:
+    except (ET.ParseError, LookupError, ValueError):
         return invalid
     if root.tag == "testsuite":
         suites = [root]
@@ -137,7 +136,7 @@ def classify_ctest_xml(rc: int, out: str, xml_data: bytes, *, timed_out: bool = 
             all_cases.add(case_id)
 
             status = (tc.attrib.get("status") or "").strip().lower()
-            if status in _BAD_STATUSES:
+            if status not in ("", "run", "fail"):
                 return invalid
             if any(c.tag in ("skipped", "error") for c in tc):
                 return invalid
@@ -153,17 +152,14 @@ def classify_ctest_xml(rc: int, out: str, xml_data: bytes, *, timed_out: bool = 
                     return invalid
                 passed += 1
 
-        for attr, actual in (
-            ("tests", len(tcs)),
-            ("failures", suite_failures),
-            ("errors", 0),
-            ("skipped", 0),
-            ("disabled", 0),
-        ):
-            if attr in suite.attrib:
-                declared = junit_observer._parse_nonneg_int(suite.attrib.get(attr))
-                if declared is None or declared != actual:
-                    return invalid
+        if not junit_observer.counts_match(suite, tests=len(tcs), failures=suite_failures,
+                                           errors=0, skipped=0, disabled=0):
+            return invalid
+
+    if root.tag == "testsuites" and not junit_observer.counts_match(
+        root, tests=len(all_cases), failures=failed, errors=0, skipped=0, disabled=0,
+    ):
+        return invalid
 
     if passed + failed == 0:
         return invalid

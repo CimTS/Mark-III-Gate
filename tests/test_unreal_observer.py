@@ -276,6 +276,22 @@ def test_classify_triple_check_and_crash_rejections():
     assert obs.classify_unreal_report(255, FAIL_MARKER, crash_entry).outcome == "incomplete"
 
 
+def test_error_events_must_match_the_declared_count():
+    obs = _load_unreal_observer()
+    passing = _pass_payload()
+    passing["tests"][0]["entries"] = [{"event": {"type": "Error", "message": " "}}]
+    assert obs.classify_unreal_report(0, PASS_MARKER, passing).outcome == "incomplete"
+
+    failing = _fail_payload()
+    row = failing["tests"][0]
+    row["errors"] = 2
+    assert obs.classify_unreal_report(255, FAIL_MARKER, failing).outcome == "incomplete"
+    row["entries"].append({"event": {"type": "Error", "message": "Another assertion failed"}})
+    assert obs.classify_unreal_report(255, FAIL_MARKER, failing).outcome == "assertion"
+    row["errors"] = 1
+    assert obs.classify_unreal_report(255, FAIL_MARKER, failing).outcome == "incomplete"
+
+
 def test_classify_schema_invariants():
     obs = _load_unreal_observer()
 

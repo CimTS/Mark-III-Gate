@@ -101,21 +101,26 @@ def _reverted_error_hint(out: str, limit: int = 180) -> str:
     return chosen
 
 
+def _checked_git(work: Path, command: str, *args: str) -> None:
+    if not git(work, command, *args).ok:
+        raise RuntimeError(f"scratch git {command} failed")
+
+
 def revert_fix(work: Path, base: str, changed, *, multilang: bool = False,
                test_globs: tuple[str, ...] = ()) -> tuple[str, ...]:
     """Put every non-test changed file back to its base state; return those files."""
     fix = tuple(p for p in changed if not is_test_file(p, multilang=multilang, test_globs=test_globs))
-    for path in fix:
-        if git(work, "cat-file", "-e", f"{base}:{path}").ok:
-            git(work, "checkout", base, "--", path)
-        else:
-            (work / path).unlink(missing_ok=True)
+    if fix:
+        # Git restores deletions and removes additions in one operation. A lookup
+        # failure must never be interpreted as evidence that a path was added.
+        _checked_git(work, "restore", f"--source={base}", "--staged", "--worktree", "--",
+                     *(f":(literal){path}" for path in fix))
     return fix
 
 
 def restore(work: Path) -> None:
-    git(work, "reset", "--hard", "--quiet", "HEAD")
-    git(work, "clean", "-fdxq", *clean_excludes(work))
+    _checked_git(work, "reset", "--hard", "--quiet", "HEAD")
+    _checked_git(work, "clean", "-fdxq", *clean_excludes(work))
 
 
 def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float = TEST_TIMEOUT,
