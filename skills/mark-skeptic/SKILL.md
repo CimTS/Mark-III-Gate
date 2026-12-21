@@ -34,14 +34,15 @@ mark-skeptic --base <base-ref> --head HEAD \
 ```
 
 `--runner {auto,pytest,node,java,godot,unity,unreal,ctest,junit,tap,generic}` (default `auto`)
-picks `pytest` when `--test-cmd` invokes pytest, `node` when `--test-cmd` starts with `node`,
-`java` when `--test-cmd` invokes `gradle`/`./gradlew`/`mvn`/`./mvnw`, `godot`/`unity` when
-`--test-cmd` invokes those runners, `junit` when any other `--test-cmd` is combined with
-`--junit-dir`, and `generic` for any other `--test-cmd`. Without `--test-cmd`, it falls back
-to changed test files (Python, Node, Java, Godot, Unity) and project markers. `tap`, `ctest`,
-and `unreal` (which also requires `--engine-dir`) are selected explicitly. Pass `--runner`
-explicitly in mixed repositories, because changed Python or Node tests win when no `--test-cmd`
-is given.
+picks `unreal` when `--engine-dir` is set. Otherwise, when `--test-cmd` is given, it classifies
+that command first: `pytest` when it invokes pytest, `node` when it starts with `node`,
+`java` when it invokes `gradle`/`./gradlew`/`mvn`/`./mvnw`, `godot` or `unity` when it invokes
+those runners, `ctest` when it invokes `ctest`, `unity` when any other command is combined with
+`--nunit-xml`, `junit` when any other command is combined with `--junit-dir`, and `generic`
+for anything else. Without `--test-cmd`, it falls back to changed test files (Python, Node,
+Java, Godot, Unity) and project markers, then `pytest`. `tap` is never picked automatically.
+Pass `--runner` explicitly in mixed repositories, because changed Python or Node tests win
+when no `--test-cmd` is given.
 
 ```bash
 # Node.js: targeted tests default to the changed node test files; default gate is node --test
