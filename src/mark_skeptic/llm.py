@@ -460,6 +460,14 @@ class DuplicateField(ValueError):
     pass
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({msg})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def _unique(pairs) -> dict:
     obj = dict(pairs)
     if len(pairs) != len(obj):
@@ -533,7 +541,7 @@ def chat(prompt: str, schema: dict, url: str, model: str, *, api: str = "auto",
     if key:
         headers["Authorization"] = f"Bearer {key}"
     max_retries = max(0, retries)
-    open_fn = opener or urllib.request.urlopen
+    open_fn = opener or _NO_REDIRECT_OPENER.open
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(target, data=json.dumps(payload).encode(), headers=headers, method="POST")
         try:

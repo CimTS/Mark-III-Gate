@@ -21,7 +21,12 @@ from threading import Lock
 from mark_skeptic.models import MAX_MUTANTS, MutantResult, MutantSpec
 from mark_skeptic.proc import git
 from mark_skeptic.red_first import TEST_TIMEOUT, run_tests
-from mark_skeptic.sandbox import linked_node_modules, unlink_node_modules
+from mark_skeptic.sandbox import (
+    clear_slot_node_modules,
+    linked_node_modules,
+    record_slot_node_modules,
+    unlink_node_modules,
+)
 from mark_skeptic.scope import is_lockfile, is_test_file
 
 MAX_WORKERS = 4
@@ -445,6 +450,26 @@ def godot_syntax_error(path: str, text: str) -> bool:
     )
 
 
+def _safe_mutant_target(root: Path, rel_path: str) -> Path | None:
+    """Resolve rel_path under root, rejecting symlinks on any component or escapes outside root."""
+    p = PurePosixPath(rel_path)
+    if p.is_absolute() or ".." in p.parts or not p.parts:
+        return None
+    root_real = root.resolve()
+    cur = root
+    for part in p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        resolved = cur.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not resolved.is_relative_to(root_real) or not resolved.is_file():
+        return None
+    return cur
+
+
 def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, *,
              multilang: bool = False, test_globs: tuple[str, ...] = ()) -> str:
     """'' when the candidate may run, else why it is inadmissible."""
@@ -457,7 +482,9 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, 
         return "not a production file changed by the patch"
     if not spec.old or len(spec.old) > MAX_SNIPPET or len(spec.new) > MAX_SNIPPET:
         return "empty or oversized snippet"
-    target = work / spec.path
+    target = _safe_mutant_target(work, spec.path)
+    if target is None:
+        return "symlinked or out-of-tree production file" if os.path.lexists(work / spec.path) else "file unreadable"
     try:
         data = target.read_bytes()
         if b"\0" in data:
@@ -486,6 +513,7 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, 
 
 
 def _clean_slot(path: Path, linked: tuple[str, ...]) -> None:
+    clear_slot_node_modules(path)
     unlink_node_modules(path, linked)
     shutil.rmtree(path, ignore_errors=True)
 
@@ -501,8 +529,11 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
         _clean_slot(copy, linked)
         shutil.rmtree(slot_tmp, ignore_errors=True)
         shutil.copytree(work, copy, symlinks=True, ignore=_COPY_IGNORE)
+        record_slot_node_modules(copy, linked)
         slot_tmp.mkdir()
-        target = copy / spec.path
+        target = _safe_mutant_target(copy, spec.path)
+        if target is None:
+            return MutantResult(spec, "error", "symlinked or out-of-tree production file")
         text = target.read_bytes().decode("utf-8")
         mutated = text.replace(spec.old, spec.new, 1)
         target.write_bytes(mutated.encode("utf-8"))
@@ -584,6 +615,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
                     _clean_slot(control, linked)
                     shutil.rmtree(control_tmp, ignore_errors=True)
                     shutil.copytree(work, control, symlinks=True, ignore=_COPY_IGNORE)
+                    record_slot_node_modules(control, linked)
                     control_tmp.mkdir()
                     run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control_tmp)},
                                     timeout=timeout, runner=runner, build_cmd=build_cmd,

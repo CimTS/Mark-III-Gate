@@ -9,6 +9,7 @@ fail closed as "incomplete".
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 import xml.etree.ElementTree as ET
@@ -21,6 +22,7 @@ from mark_skeptic.proc import run
 
 _LIMIT = 8 * 1024 * 1024
 _SKIP_DIRS = frozenset({".git", ".tmp"})
+_XXE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
 def resolve_report_dirs(work: Path, env: dict[str, str] | None,
@@ -48,24 +50,53 @@ def resolve_report_dirs(work: Path, env: dict[str, str] | None,
     return tuple(out)
 
 
-def discover_xmls_in_dirs(dirs: Iterable[Path]) -> list[Path]:
-    """Locate .xml files inside existing directories in dirs."""
+def discover_xmls_in_dirs(dirs: Iterable[Path], *, root: Path | None = None) -> list[Path]:
+    """Locate non-symlink .xml files inside existing directories in dirs."""
+    allowed_root = root.resolve() if root is not None else None
     found: set[Path] = set()
     for base in dirs:
-        if not base.is_dir():
+        if base.is_symlink() or not base.is_dir():
             continue
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        try:
+            base_res = base.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        eff_root = allowed_root if allowed_root is not None else base_res
+        if not base_res.is_relative_to(eff_root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base_res, followlinks=False):
             cur = Path(dirpath)
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in _SKIP_DIRS and not (cur / d).is_symlink()
+            ]
             for name in filenames:
-                if name.lower().endswith(".xml"):
-                    found.add((cur / name).resolve())
+                if not name.lower().endswith(".xml"):
+                    continue
+                cand = cur / name
+                if cand.is_symlink():
+                    continue
+                try:
+                    resolved = cand.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if resolved.is_relative_to(eff_root) and resolved.is_file():
+                    found.add(resolved)
     return sorted(found)
 
 
-def clean_xmls(paths: Iterable[Path]) -> None:
-    """Remove pre-existing JUnit XML reports before launching a test command."""
+def clean_xmls(paths: Iterable[Path], *, root: Path | None = None) -> None:
+    """Remove pre-existing non-symlink JUnit XML reports before launching a test command."""
+    allowed_root = root.resolve() if root is not None else None
     for xml_path in paths:
+        if xml_path.is_symlink():
+            continue
+        if allowed_root is not None:
+            try:
+                if not xml_path.resolve(strict=False).is_relative_to(allowed_root):
+                    continue
+            except (OSError, RuntimeError):
+                continue
         try:
             xml_path.unlink(missing_ok=True)
         except OSError:
@@ -112,7 +143,7 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
     passed = failed = errored = skipped = non_assertion = 0
 
     for _, data in xml_docs:
-        if not data:
+        if not data or _XXE_RE.search(data):
             return invalid
         try:
             root = ET.fromstring(data)
@@ -195,14 +226,15 @@ def observe_with_discovery(work: Path, test_cmd: str, timeout: float, env=None, 
     """Clean reports, optionally build, run test_cmd, and classify only fresh JUnit XML."""
     if not test_cmd or not test_cmd.strip():
         return CaseRun(127, "", "unsupported")
+    work_res = work.resolve()
     merged = {**os.environ, **env} if env else dict(os.environ)
-    clean_xmls(discover_fn())
+    clean_xmls(discover_fn(), root=work_res)
     if build_cmd and build_cmd.strip():
         btimeout = timeout if build_timeout is None else build_timeout
         failed = run_build(work, build_cmd, btimeout, merged)
         if failed is not None:
             return failed
-        clean_xmls(discover_fn())
+        clean_xmls(discover_fn(), root=work_res)
     floor_ns = mtime_floor_ns(work)
 
     shell = shutil.which("bash") or "sh"
@@ -217,12 +249,18 @@ def observe_with_discovery(work: Path, test_cmd: str, timeout: float, env=None, 
     xml_docs: list[tuple[str, bytes]] = []
     total_bytes = 0
     for xml_path in xml_paths:
+        if xml_path.is_symlink():
+            return CaseRun(proc.rc, proc.out, "incomplete")
         try:
-            st = xml_path.stat()
+            resolved = xml_path.resolve(strict=True)
+            if not resolved.is_relative_to(work_res):
+                return CaseRun(proc.rc, proc.out, "incomplete")
+            st = resolved.stat()
             if st.st_mtime_ns < floor_ns:
                 return CaseRun(proc.rc, proc.out, "incomplete")
-            data = xml_path.read_bytes()
-        except OSError:
+            with resolved.open("rb") as fh:
+                data = fh.read(_LIMIT - total_bytes + 1)
+        except (OSError, RuntimeError):
             return CaseRun(proc.rc, proc.out, "incomplete")
         total_bytes += len(data)
         if total_bytes > _LIMIT:
@@ -249,7 +287,7 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
         return CaseRun(127, "", "incomplete")
     return observe_with_discovery(
         work, test_cmd, timeout, merged,
-        discover_fn=lambda: discover_xmls_in_dirs(dirs),
+        discover_fn=lambda: discover_xmls_in_dirs(dirs, root=work),
         build_cmd=build_cmd, build_timeout=build_timeout,
         require_classname=False, failure_validator=None,
     )

@@ -261,7 +261,8 @@ def build_bwrap_argv(
         "--ro-bind", str(work), "/work",
     ])
     for dname in _WRITABLE_PROJECT_DIRS:
-        argv.extend(["--bind", str(work / dname), f"/work/{dname}"])
+        target = _validate_writable_project_dir(work, dname)
+        argv.extend(["--bind", str(target), f"/work/{dname}"])
     argv.extend([
         "--bind", str(scratch), "/scratch",
         "--bind", str(scratch / "tmp"), "/tmp",
@@ -289,6 +290,22 @@ def build_bwrap_argv(
     return argv
 
 
+def _validate_writable_project_dir(work: Path, dname: str) -> Path:
+    """Ensure a writable UE project dir is not a symlink and stays inside work."""
+    work_res = work.resolve()
+    target = work_res / dname
+    if os.path.lexists(target):
+        if target.is_symlink() or not target.is_dir():
+            raise ValueError(f"unsafe writable project dir: {dname}")
+        try:
+            resolved = target.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"unsafe writable project dir: {dname}") from exc
+        if not resolved.is_relative_to(work_res):
+            raise ValueError(f"unsafe writable project dir escapes work: {dname}")
+    return target
+
+
 def _prepare_sandbox_dirs(base: Path, work: Path) -> tuple[Path, Path, Path]:
     scratch = base / "scratch"
     out_dir = base / "out"
@@ -302,7 +319,8 @@ def _prepare_sandbox_dirs(base: Path, work: Path) -> tuple[Path, Path, Path]:
     (etc_dir / "passwd").write_text(f"builder:x:{uid}:{gid}:Builder:/scratch/home:/bin/sh\n")
     (etc_dir / "group").write_text(f"builder:x:{gid}:\n")
     for dname in _WRITABLE_PROJECT_DIRS:
-        (work / dname).mkdir(parents=True, exist_ok=True)
+        target = _validate_writable_project_dir(work, dname)
+        target.mkdir(parents=True, exist_ok=True)
     return scratch, out_dir, etc_dir
 
 
@@ -324,7 +342,10 @@ def observe(
     work_res = work.resolve()
 
     with tempfile.TemporaryDirectory(prefix="mark-unreal-", dir=work_res.parent) as tmp:
-        scratch, out_dir, etc_dir = _prepare_sandbox_dirs(Path(tmp), work_res)
+        try:
+            scratch, out_dir, etc_dir = _prepare_sandbox_dirs(Path(tmp), work_res)
+        except ValueError as exc:
+            return CaseRun(127, str(exc), "incomplete")
 
         if build_cmd and build_cmd.strip():
             build_argv = build_bwrap_argv(
