@@ -30,7 +30,7 @@ from mark_skeptic.models import EXIT_CODES, Evidence, GateResult, IdentityResult
 from mark_skeptic.report import report_name, write_report
 from mark_skeptic.verdict import decide
 
-RUNNERS = ("auto", "pytest", "node", "java", "godot", "unity", "ctest", "junit", "tap", "generic")
+RUNNERS = ("auto", "pytest", "node", "java", "godot", "unity", "unreal", "ctest", "junit", "tap", "generic")
 NODE_TEST_SUFFIXES = (".test.mjs", ".test.js", ".test.cjs")
 JAVA_CMD_NAMES = frozenset({"gradle", "gradlew", "gradlew.bat", "mvn", "mvnw", "mvnw.cmd"})
 JAVA_GRADLE_MARKERS = ("gradlew", "build.gradle", "build.gradle.kts")
@@ -117,6 +117,8 @@ def build_parser() -> argparse.ArgumentParser:
                    "--runner java/godot/unity; env fallback: MARK_SKEPTIC_JUNIT_DIR)")
     t.add_argument("--nunit-xml", default=None, metavar="PATH",
                    help="NUnit3 XML test results path (for --runner unity; env fallback: MARK_SKEPTIC_NUNIT_XML)")
+    t.add_argument("--engine-dir", default=None, metavar="DIR",
+                   help="Unreal Engine root directory (mounted read-only at /opt/ue for --runner unreal)")
     t.add_argument("--test-timeout", type=float, default=red_first.TEST_TIMEOUT, metavar="S")
     t.add_argument("--gate-cmd", help="full-suite gate command run with bash in the scratch tree "
                    "(default: '<python> -m pytest -q -p no:cacheprovider' for pytest, "
@@ -281,10 +283,13 @@ def _has_unity_markers(work: Path) -> bool:
 
 
 def select_runner(requested: str, changed, test_cmd: str | None, work: Path | None = None, *,
-                  junit_dir: str | None = None, nunit_xml: str | None = None) -> str:
+                  junit_dir: str | None = None, nunit_xml: str | None = None,
+                  engine_dir: str | None = None) -> str:
     """Resolve --runner auto: classify explicit --test-cmd first, else changed files and build markers."""
     if requested != "auto":
         return requested
+    if engine_dir and str(engine_dir).strip():
+        return "unreal"
     if test_cmd and test_cmd.strip():
         if _is_pytest_cmd(test_cmd):
             return "pytest"
@@ -459,7 +464,12 @@ def pipeline(args, root: Path) -> Evidence:
     hygiene = source_hygiene.check(work, ident.changed, test_globs=test_globs)
     build_timeout = args.build_timeout if args.build_timeout is not None else args.test_timeout
     runner = select_runner(args.runner, ident.changed, args.test_cmd, work=work,
-                           junit_dir=args.junit_dir, nunit_xml=args.nunit_xml)
+                           junit_dir=args.junit_dir, nunit_xml=args.nunit_xml,
+                           engine_dir=args.engine_dir)
+    if runner == "unreal":
+        from mark_skeptic import unreal_observer
+        unreal_observer.validate_engine_dir(args.engine_dir)
+        unreal_observer.require_bwrap()
     if runner == "node":
         test_cmd = args.test_cmd or default_node_cmd(work, ident.changed, test_globs=test_globs)
     elif runner == "java":
@@ -468,13 +478,13 @@ def pipeline(args, root: Path) -> Evidence:
         test_cmd = args.test_cmd or default_godot_cmd(work, ident.changed, test_globs=test_globs)
     elif runner == "unity":
         test_cmd = args.test_cmd or default_unity_cmd(work, ident.changed, test_globs=test_globs)
-    elif runner in ("generic", "junit", "tap", "ctest"):
+    elif runner in ("generic", "junit", "tap", "ctest", "unreal"):
         test_cmd = args.test_cmd or ""
     else:
         test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python, test_globs=test_globs)
     if args.no_gate:
         gate_res = GateResult(False, detail="skipped")
-    elif runner in ("generic", "junit", "tap", "ctest") and not args.gate_cmd and not test_cmd:
+    elif runner in ("generic", "junit", "tap", "ctest", "unreal") and not args.gate_cmd and not test_cmd:
         gate_res = GateResult(True, False, 0, None, f"{runner} runner needs --test-cmd")
     else:
         if args.gate_cmd:
@@ -487,7 +497,7 @@ def pipeline(args, root: Path) -> Evidence:
             cmd = default_godot_gate_cmd(work) or test_cmd
         elif runner == "unity":
             cmd = default_unity_gate_cmd(work) or test_cmd
-        elif runner in ("generic", "junit", "tap", "ctest"):
+        elif runner in ("generic", "junit", "tap", "ctest", "unreal"):
             cmd = test_cmd
         else:
             cmd = f"{shlex.quote(args.python)} -m pytest -q -p no:cacheprovider"
@@ -501,14 +511,15 @@ def pipeline(args, root: Path) -> Evidence:
             gate_res = gate.run_gate(work, cmd, timeout=args.gate_timeout,
                                      baseline_count=args.baseline_count, runner=runner,
                                      build_cmd=args.build_cmd, build_timeout=build_timeout,
-                                     junit_dir=args.junit_dir, nunit_xml=args.nunit_xml)
+                                     junit_dir=args.junit_dir, nunit_xml=args.nunit_xml,
+                                     engine_dir=args.engine_dir)
             red_first.restore(work)
     if test_cmd:
         red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout,
                               runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
                               build_timeout=build_timeout, junit_dir=args.junit_dir,
-                              nunit_xml=args.nunit_xml)
-    elif runner in ("generic", "junit", "tap", "ctest"):
+                              nunit_xml=args.nunit_xml, engine_dir=args.engine_dir)
+    elif runner in ("generic", "junit", "tap", "ctest", "unreal"):
         red = RedFirstResult(False, False, False, f"{runner} runner needs --test-cmd")
     elif runner == "java":
         red = RedFirstResult(False, False, False, "no Gradle/Maven build file in the repo and no --test-cmd")
@@ -541,7 +552,7 @@ def pipeline(args, root: Path) -> Evidence:
                                         max_mutants=args.max_mutants, timeout=args.test_timeout,
                                         runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
                                         build_timeout=build_timeout, junit_dir=args.junit_dir,
-                                        nunit_xml=args.nunit_xml,
+                                        nunit_xml=args.nunit_xml, engine_dir=args.engine_dir,
                                         mutant_workers=args.mutant_workers)
         except llm.LlmError as exc:
             llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code, detail=exc.detail)

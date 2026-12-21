@@ -493,7 +493,7 @@ def _clean_slot(path: Path, linked: tuple[str, ...]) -> None:
 def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str, original,
              timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
              build_timeout: float | None = None, junit_dir: str | None = None,
-             nunit_xml: str | None = None) -> MutantResult:
+             nunit_xml: str | None = None, engine_dir: str | None = None) -> MutantResult:
     copy = scratch / f"slot-{slot}"
     slot_tmp = scratch / f"slot-{slot}-tmp"
     linked = linked_node_modules(work)
@@ -509,7 +509,7 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
         proc = run_tests(copy, test_cmd, {**os.environ, "TMPDIR": str(slot_tmp)},
                          changed=(spec.path,), timeout=timeout, runner=runner,
                          build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
-                         nunit_xml=nunit_xml)
+                         nunit_xml=nunit_xml, engine_dir=engine_dir)
         if proc.ok:
             # The unique snippet may include unchanged context before the actual edit.
             prefix = os.path.commonprefix((spec.old, spec.new))
@@ -539,6 +539,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
                 runner: str = "pytest", test_globs: tuple[str, ...] = (),
                 build_cmd: str | None = None, build_timeout: float | None = None,
                 junit_dir: str | None = None, nunit_xml: str | None = None,
+                engine_dir: str | None = None,
                 mutant_workers: int = MAX_WORKERS) -> tuple[MutantResult, ...]:
     """Inadmissible and trivial specs are reported, not run; survivors/errors are rerun serially."""
     specs = list(specs)[: max(0, max_mutants)]
@@ -587,7 +588,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
                     run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control_tmp)},
                                     timeout=timeout, runner=runner, build_cmd=build_cmd,
                                     build_timeout=build_timeout, junit_dir=junit_dir,
-                                    nunit_xml=nunit_xml)
+                                    nunit_xml=nunit_xml, engine_dir=engine_dir)
                     cases = run.cases if run.ok else frozenset()
                 finally:
                     _clean_slot(control, linked)
@@ -599,14 +600,14 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
         first = list(pool.map(
             lambda i: _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
                                build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
-                               nunit_xml=nunit_xml),
+                               nunit_xml=nunit_xml, engine_dir=engine_dir),
             runnable,
         ))
     for i, r in zip(runnable, first):
         results[i] = (
             _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
                      build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
-                     nunit_xml=nunit_xml)
+                     nunit_xml=nunit_xml, engine_dir=engine_dir)
             if r.status in ("survived", "error") else r
         )
     return tuple(r for r in results if r is not None)

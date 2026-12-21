@@ -94,7 +94,8 @@ def _structured_result(res: CaseRun, timeout: float, baseline_count: int | None,
 def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
              baseline_count: int | None = None, runner: str = "pytest",
              build_cmd: str | None = None, build_timeout: float | None = None,
-             junit_dir: str | None = None, nunit_xml: str | None = None) -> GateResult:
+             junit_dir: str | None = None, nunit_xml: str | None = None,
+             engine_dir: str | None = None) -> GateResult:
     """Run gate_cmd in the scratch tree. Output stays out of the report so verdicts are reproducible."""
     tmp = work.parent / "gate-tmp"
     tmp.mkdir(exist_ok=True)
@@ -123,6 +124,13 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
             from mark_skeptic import unity_observer
             res = unity_observer.observe(work, gate_cmd, timeout, env=base_env,
                                          nunit_xml=nunit_xml, junit_dir=junit_dir)
+            return _structured_result(res, timeout, baseline_count)
+
+        if runner == "unreal":
+            from mark_skeptic import unreal_observer
+            res = unreal_observer.observe(work, gate_cmd, timeout, env=base_env,
+                                          build_cmd=build_cmd, build_timeout=build_timeout,
+                                          engine_dir=engine_dir)
             return _structured_result(res, timeout, baseline_count)
 
         if runner == "junit":
