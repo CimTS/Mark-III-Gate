@@ -142,25 +142,32 @@ judged by its exit status (and pytest-style `N passed` summary when `--baseline-
 
 With `--runner auto`, in this order:
 
-1. `pytest` if `--test-cmd` is a pytest command (`python -m pytest ...`, `pytest ...`), or if the
-   patch changes Python test files (`tests/` or `test/` directories, `test_*.py`, `*_test.py`,
-   `conftest.py`).
-2. `node` if `--test-cmd` starts with `node` or `nodejs`, or if the patch changes
-   `.test.mjs` / `.test.js` / `.test.cjs` files (including under `__tests__/`).
-3. `java` if `--test-cmd` starts with `gradle`/`./gradlew`/`mvn`/`./mvnw`, or if the patch
-   changes Java test files (`src/test/java/...`, `src/it/java/...`, `*Test.java`, `*Tests.java`,
-   `*IT.java`, `Test*.java`).
-4. `junit` if any other `--test-cmd` is given **and** `--junit-dir` is given on the command line
+1. `unreal` if `--engine-dir` is set.
+2. `pytest` if `--test-cmd` is a pytest command (`python -m pytest ...`, `pytest ...`).
+3. `node` if `--test-cmd` starts with `node` or `nodejs`.
+4. `java` if `--test-cmd` starts with `gradle`/`./gradlew`/`mvn`/`./mvnw`.
+5. `godot` or `unity` if `--test-cmd` invokes those runners.
+6. `ctest` if `--test-cmd` invokes `ctest` or `ctest.exe` (a direct path, or `ctest` behind
+   `env`/`bash`/`sh`/`zsh`).
+7. `unity` if any other `--test-cmd` is given and `--nunit-xml` is set.
+8. `junit` if any other `--test-cmd` is given **and** `--junit-dir` is given on the command line
    (`MARK_SKEPTIC_JUNIT_DIR` alone does not select `junit`).
-5. `generic` if any other `--test-cmd` is given.
-6. `java` if no `--test-cmd` was given and Gradle/Maven build files (`gradlew`, `build.gradle`,
-   `build.gradle.kts`, `mvnw`, `pom.xml`) are present.
-7. Otherwise `pytest`.
+9. `generic` if any other `--test-cmd` is given.
+10. Without `--test-cmd`: `pytest` for changed Python test files (`tests/` or `test/` directories,
+    `test_*.py`, `*_test.py`, `conftest.py`); `node` for changed `.test.mjs` / `.test.js` /
+    `.test.cjs` files (including under `__tests__/`); `java` for changed Java test files
+    (`src/test/java/...`, `src/it/java/...`, `*Test.java`, `*Tests.java`, `*IT.java`, `Test*.java`);
+    `godot` for changed Godot test files; `unity` when `ProjectSettings/ProjectVersion.txt` exists
+    and the patch changes Unity test files; `godot` when `project.godot` is present; `unity` when
+    Unity project markers (`ProjectSettings/ProjectVersion.txt` and `Assets/`) are present; `java`
+    when Gradle/Maven build files (`gradlew`, `build.gradle`, `build.gradle.kts`, `mvnw`, `pom.xml`)
+    are present.
+11. Otherwise `pytest`.
 
-`tap` is never selected automatically; pass `--runner tap` explicitly. Because changed Python
-or Node tests win over Java or a generic `--test-cmd`, pass `--runner java`, `--runner node`,
-`--runner junit`, `--runner tap` or `--runner generic` explicitly in mixed-language
-repositories. An explicit `--runner` is always used as given.
+`tap` is never selected automatically; pass `--runner tap` explicitly. `auto` selects `unreal`
+only from `--engine-dir`, and `ctest` only from a `ctest` `--test-cmd`. Pass `--runner`
+explicitly in mixed-language repositories, because changed Python or Node tests win when no
+`--test-cmd` is given. An explicit `--runner` is always used as given.
 
 ### pytest
 
