@@ -21,7 +21,9 @@ _NOISE_RE = re.compile(
 )
 _PRIMARY_ERR_RE = re.compile(
     r"SCRIPT ERROR:|ImportError:|ModuleNotFoundError:|AttributeError:|NameError:"
-    r"|SyntaxError:|TypeError:|ReferenceError:|Error \[ERR_[A-Z_]+\]:|Cannot find (?:module|package)"
+    r"|SyntaxError:|TypeError:|ReferenceError:|KeyError:|IndexError:|ValueError:"
+    r"|ZeroDivisionError:|FileNotFoundError:|RuntimeError:|LookupError:"
+    r"|Error \[ERR_[A-Z_]+\]:|Cannot find (?:module|package)"
     r"|error CS\d+:|error\[E\d+\]:"
 )
 _FALLBACK_ERR_RE = re.compile(r"\b(?:ERROR:|Error:|FAILED:|cannot find\b|undefined:)")
@@ -190,10 +192,17 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
         return RedFirstResult(True, False, restored.ok,
                               "targeted tests still pass with the fix reverted (tautological)", got, n)
     if got not in ("assertion", "production"):
-        base_msg = (
-            "reverted run lacks a verified behavioral failure (setup, import, "
-            "collection, deselection or unsupported runner)"
-        )
+        if got == "callfail":
+            base_msg = (
+                "reverted run lacks a verified behavioral failure "
+                "(test raised a non-assertion exception; use assert with .get() or None checks "
+                "instead of uncaught KeyError/AttributeError/IndexError)"
+            )
+        else:
+            base_msg = (
+                "reverted run lacks a verified behavioral failure (setup, import, "
+                "collection, deselection or unsupported runner)"
+            )
         hint = _reverted_error_hint(reverted.out)
         msg = f"{base_msg}; cause: {hint}" if hint else base_msg
         return RedFirstResult(True, False, restored.ok, msg, got, n)
