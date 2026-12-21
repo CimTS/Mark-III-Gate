@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from mark_skeptic import gate, mutants, report, scope, verdict
+from mark_skeptic import gate, mutants, red_first, report, scope, verdict
 from mark_skeptic.evidence import split_pytest_cmd
 from mark_skeptic.models import (
     EXIT_CODES,
@@ -49,6 +49,57 @@ def test_passed_count():
     assert gate.passed_count("==== 12 passed, 1 skipped in 0.3s ====") == 12
     assert gate.passed_count("3 passed\n...\n7 passed in 1s") == 7
     assert gate.passed_count("no summary") is None
+
+
+def test_literal_paths_do_not_include_glob_siblings(make_repo):
+    repo, base, _ = make_repo(
+        {"[id].txt": "old\n2\n", "i.txt": "1\nold\n"},
+        {"[id].txt": "new\n2\n", "i.txt": "1\nnew\n"},
+    )
+    assert mutants.touched_lines(repo, base, "[id].txt") == {1}
+    # The sibling is a test according to the caller's custom layout.
+    red_first.revert_fix(repo, base, ("[id].txt", "i.txt"), test_globs=("i.txt",))
+    assert (repo / "[id].txt").read_text() == "old\n2\n"
+    assert (repo / "i.txt").read_text() == "1\nnew\n"
+
+
+def test_revert_handles_additions_and_deletions_together(make_repo):
+    repo, base, _ = make_repo({"old.txt": "removed"}, {"old.txt": None, "new.txt": "added"})
+    red_first.revert_fix(repo, base, ("new.txt", "old.txt"))
+    assert (repo / "old.txt").read_text() == "removed"
+    assert not (repo / "new.txt").exists()
+    red_first.restore(repo)
+    assert not (repo / "old.txt").exists()
+    assert (repo / "new.txt").read_text() == "added"
+
+
+def test_missing_base_cannot_be_treated_as_an_added_file(make_repo):
+    repo, _, _ = make_repo({"score.txt": "old"}, {"score.txt": "new"})
+    with pytest.raises(RuntimeError):
+        red_first.revert_fix(repo, "missing-revision", ("score.txt",))
+    assert (repo / "score.txt").read_text() == "new"
+    with pytest.raises(RuntimeError):
+        mutants.touched_lines(repo, "missing-revision", "score.txt")
+
+
+@pytest.mark.parametrize("command", ["reset", "clean"])
+def test_failed_scratch_restore_blocks_further_evidence(make_repo, monkeypatch, command):
+    from mark_skeptic.proc import Proc, git
+
+    repo, _, _ = make_repo({"score.txt": "old"}, {"score.txt": "new"})
+
+    def fail_step(work, step, *args):
+        return Proc(1, "failed") if step == command else git(work, step, *args)
+
+    monkeypatch.setattr(red_first, "git", fail_step)
+    with pytest.raises(RuntimeError):
+        red_first.restore(repo)
+
+
+def test_overlapping_snippet_is_not_unique(tmp_path):
+    (tmp_path / "limit.py").write_text("LIMIT = 111\n")
+    spec = MutantSpec("m", "limit.py", "11", "31")
+    assert "need exactly 1" in mutants.validate(spec, frozenset({"limit.py"}), tmp_path, lambda _: {1})
 
 
 def test_mutant_validation(tmp_path):
