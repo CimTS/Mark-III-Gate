@@ -6,6 +6,7 @@ evidence always renders the same bytes and the same digest.
 from __future__ import annotations
 
 import hashlib
+import tempfile
 from pathlib import Path
 
 from mark_skeptic import DISPLAY_NAME, __version__
@@ -78,12 +79,19 @@ def report_name(report: Report) -> str:
 
 
 def write_report(report: Report, out: Path) -> tuple[Path, str]:
-    """Write the report atomically (out is a file path); return (path, sha256 of the bytes)."""
+    """Stage both files, then publish the report last. Readers must check its digest."""
     data = render(report).encode()
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(out)
+    if out.is_dir():
+        raise IsADirectoryError(out)
     digest = hashlib.sha256(data).hexdigest()
-    out.with_name(out.name + ".sha256").write_text(f"{digest}  {out.name}\n")
+    # A failed sidecar write must not publish a new verdict. Each rename is
+    # atomic on this filesystem, but the pair is not one atomic operation.
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".mark-report-") as staging:
+        body = Path(staging) / "report"
+        sidecar = Path(staging) / "checksum"
+        body.write_bytes(data)
+        sidecar.write_text(f"{digest}  {out.name}\n", encoding="utf-8")
+        sidecar.replace(out.with_name(out.name + ".sha256"))
+        body.replace(out)
     return out, digest

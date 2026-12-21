@@ -595,13 +595,16 @@ def main(argv=None) -> int:
     label, reasons, notes = decide(ev)
     report = Report(label, reasons, ev, notes)
     out = Path(args.out) if args.out else Path(args.out_dir) / report_name(report)
-    print(f"{DISPLAY_NAME} VERDICT: {label}")
     try:
-        path, digest = write_report(report, out.expanduser())
-        print(f"report: {path}\nsha256: {digest}")
+        receipt = write_report(report, out.expanduser())
     except OSError as exc:
+        receipt = None
         print(f"mark-skeptic: could not write report: {type(exc).__name__}", file=sys.stderr)
         label = "ERROR" if label == "REAL" else label
+    print(f"{DISPLAY_NAME} VERDICT: {label}")
+    if receipt is not None:
+        path, digest = receipt
+        print(f"report: {path}\nsha256: {digest}")
     for r in reasons:
         print(f"  - {r}")
     for n in notes:

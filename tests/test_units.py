@@ -185,3 +185,28 @@ def test_report_is_deterministic_and_branded(tmp_path):
     import hashlib
     assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
     assert not list(Path(tmp_path).glob("*.tmp"))
+
+
+@pytest.mark.parametrize("blocked", ["report", "checksum"])
+def test_failed_publication_never_announces_real(tmp_path, capsys, monkeypatch, blocked):
+    from mark_skeptic import cli
+
+    out = tmp_path / "verdict.md"
+    checksum = tmp_path / "verdict.md.sha256"
+    if blocked == "checksum":
+        out.write_text("previous verdict\n")
+        checksum.mkdir()
+    else:
+        out.mkdir()
+    monkeypatch.setattr(cli.preflight, "check", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "pipeline", lambda args, root: _ev())
+    rc = cli.main(["--base", "base", "--tmp-root", str(tmp_path), "--out", str(out)])
+    captured = capsys.readouterr()
+    assert rc == EXIT_CODES["ERROR"]
+    assert "VERDICT: ERROR" in captured.out and "VERDICT: REAL" not in captured.out
+    assert "could not write report" in captured.err
+    if blocked == "checksum":
+        assert out.read_text() == "previous verdict\n"
+    else:
+        assert not checksum.exists()
+    assert not list(tmp_path.glob(".mark-report-*"))
