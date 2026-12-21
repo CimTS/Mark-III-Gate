@@ -163,12 +163,20 @@ def test_test_only_change_never_opens_candidate(tmp_path, monkeypatch):
     path.write_text("assert 'token' in Path('router.py').read_text()")
     (tmp_path / "router.py").write_text("token = 1")
 
-    def unexpected_read(*args, **kwargs):
-        pytest.fail("No runtime change, no test inspection")
-
-    monkeypatch.setattr(type(path), "read_bytes", unexpected_read)
     assert hasattr(cli, "source_hygiene")
-    assert cli.source_hygiene.check(tmp_path, (TEST,)) == ()
+    reads = []
+    read_bytes = type(path).read_bytes
+
+    def record_read(file):
+        reads.append(file)
+        return read_bytes(file)
+
+    # The observer must still be able to read the failing test's own AST.
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "read_bytes", record_read)
+        result = cli.source_hygiene.check(tmp_path, (TEST,))
+    assert result == ()
+    assert path not in reads
 
 
 def test_unchanged_test_file_is_not_scanned(tmp_path):
