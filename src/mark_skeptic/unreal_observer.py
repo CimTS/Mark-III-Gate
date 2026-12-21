@@ -162,24 +162,27 @@ def classify_unreal_report(
         if not isinstance(entries, list) or not _is_nonneg_int(errors):
             return invalid
 
-        error_messages: list[str] = []
+        error_events = 0
         for entry in entries:
             if not isinstance(entry, dict):
                 return invalid
             event = entry.get("event")
-            if isinstance(event, dict) and event.get("type") == "Error":
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                return invalid
+            if event["type"] == "Error":
                 msg = event.get("message")
-                if isinstance(msg, str) and msg.strip():
-                    if _FATAL_OR_INFRA_RE.search(msg):
-                        return invalid
-                    error_messages.append(msg)
+                if not isinstance(msg, str) or not msg.strip() or _FATAL_OR_INFRA_RE.search(msg):
+                    return invalid
+                error_events += 1
 
+        if error_events != errors:
+            return invalid
         if state == "Success":
-            if errors != 0 or error_messages:
+            if errors != 0:
                 return invalid
             actual_succeeded += 1
         else:
-            if errors < 1 or not error_messages:
+            if errors < 1:
                 return invalid
             actual_failed += 1
 

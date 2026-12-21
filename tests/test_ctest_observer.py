@@ -46,6 +46,47 @@ def test_ctest_runner_registered_and_auto_selected():
     assert cli.select_runner("ctest", ("src/rules.cpp",), "custom-wrapper.sh") == "ctest"
 
 
+@pytest.mark.parametrize("declared", [
+    'tests="1"', 'failures="1"', 'errors="1"', 'skipped="1"', 'tests="unknown"', 'tests="²"',
+])
+def test_xml_wrapper_counts_must_match_all_suites(declared):
+    from mark_skeptic import java_observer, junit_observer
+
+    obs = _load_ctest_observer()
+    suites = (
+        '<testsuite tests="1"><testcase name="first" classname="Score" status="run"/></testsuite>'
+        '<testsuite tests="1"><testcase name="second" classname="Score" status="run"/></testsuite>'
+    )
+    invalid = f"<testsuites {declared}>{suites}</testsuites>".encode()
+    valid = f'<testsuites tests="2" failures="0">{suites}</testsuites>'.encode()
+    assert obs.classify_ctest_xml(0, "", valid).ok
+    assert obs.classify_ctest_xml(0, "", invalid).outcome == "incomplete"
+    for runner in (junit_observer, java_observer):
+        assert runner.classify_junit_xml(0, "", [("a.xml", valid)]).ok
+        assert runner.classify_junit_xml(0, "", [("a.xml", invalid)]).outcome == "incomplete"
+
+
+def test_xml_aggregate_is_per_document_and_includes_skipped_cases():
+    from mark_skeptic import junit_observer
+
+    def document(name):
+        return (f'<testsuites tests="2" skipped="1"><testsuite name="{name}">'
+                '<testcase name="a"/><testcase name="b"><skipped/></testcase></testsuite></testsuites>').encode()
+
+    documents = [(name, document(name)) for name in ("one", "two")]
+    result = junit_observer.classify_junit_xml(0, "", documents)
+    assert result.ok and result.cases == {"one#a", "two#a"}
+
+
+@pytest.mark.parametrize("status", ["timeout", "error"])
+def test_incomplete_case_status_cannot_earn_a_pass(status):
+    from mark_skeptic import junit_observer
+
+    doc = _xml(f'<testcase classname="Score" name="case" status="{status}"/>')
+    assert _load_ctest_observer().classify_ctest_xml(0, "", doc).outcome == "incomplete"
+    assert junit_observer.classify_junit_xml(0, "", [("a.xml", doc)]).outcome == "incomplete"
+
+
 def test_classify_pass_and_genuine_assertion_failure():
     obs = _load_ctest_observer()
     passing = _xml(
