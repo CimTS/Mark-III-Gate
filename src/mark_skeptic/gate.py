@@ -130,6 +130,11 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
             res = junit_observer.observe(work, gate_cmd, timeout, env=base_env, junit_dir=junit_dir)
             return _structured_result(res, timeout, baseline_count)
 
+        if runner == "ctest":
+            from mark_skeptic import ctest_observer
+            res = ctest_observer.observe(work, gate_cmd, timeout, env=base_env)
+            return _structured_result(res, timeout, baseline_count)
+
         if runner == "tap":
             from mark_skeptic import tap_observer
             res = tap_observer.observe(work, gate_cmd, timeout, env=base_env)

@@ -33,13 +33,21 @@ APIS = ("auto", "ollama", "openai")
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 _SLASH_ONLY_COMMENT_EXTS = frozenset({
     ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
-    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m", ".mm",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".inl", ".m", ".mm",
     ".rs", ".go", ".java", ".kt", ".kts", ".scala", ".groovy", ".gradle",
     ".cs", ".swift", ".dart", ".zig", ".php",
     ".css", ".scss", ".less", ".sass", ".glsl", ".wgsl", ".hlsl", ".gdshader",
     ".proto", ".jsonc", ".v", ".sv", ".sol",
 })
 _BLOCK_ONLY_COMMENT_EXTS = frozenset({".css"})
+_CPP_PROD_EXTS = frozenset({".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".inl"})
+_CPP_MUTANT_GUIDANCE = (
+    "C/C++ mutation rules:\n"
+    "- Focus on boundary (> vs >=, < vs <=, off-by-one), clamp, sign, unit, state-update, "
+    "wrong-variable, and event-order defects.\n"
+    "- NEVER introduce undefined behavior, uninitialized reads, infinite loops, function signature/API "
+    "changes, reflection macro edits, build-flag edits, or #include edits.\n"
+)
 
 
 def mutant_schema(max_items: int = MAX_MUTANTS) -> dict:
@@ -69,10 +77,11 @@ def mutant_schema(max_items: int = MAX_MUTANTS) -> dict:
 MUTANT_SCHEMA = mutant_schema(MAX_MUTANTS)
 
 
-def mutant_prompt(max_items: int = MAX_MUTANTS) -> str:
+def mutant_prompt(max_items: int = MAX_MUTANTS, *, include_cpp_guidance: bool = False) -> str:
     """Build the mutant proposal prompt with a dynamic mutant ceiling."""
     cap = max(1, int(max_items))
     schema = mutant_schema(cap)
+    cpp_block = _CPP_MUTANT_GUIDANCE if include_cpp_guidance else ""
     return (
         f"You are a mutation tester. From this diff propose ONLY the highest-impact single-edit behavioural "
         f"mutants of the PRODUCTION code it adds or changes (never test files): at least 1 and at most {cap}; "
@@ -92,11 +101,25 @@ def mutant_prompt(max_items: int = MAX_MUTANTS) -> str:
         'return value, status or exception (e.g. sub.endswith("/") then any(not p for p in sub.split("/")));\n'
         "- mutations to dead or unreachable fallback branches;\n"
         "- changes to default initializers that are unconditionally overwritten before first read.\n"
-        "Answer with JSON only, matching this schema: " + json.dumps(schema) + "\n\nDIFF:\n"
+        + cpp_block
+        + "Answer with JSON only, matching this schema: " + json.dumps(schema) + "\n\nDIFF:\n"
     )
 
 
 MUTANT_PROMPT = mutant_prompt(MAX_MUTANTS)
+
+
+def _diff_has_cpp_prod(diff: str, *, runner: str = "auto", test_globs: Sequence[str] = ()) -> bool:
+    multilang = runner != "pytest"
+    for line in diff.splitlines():
+        if not line.startswith("+++ "):
+            continue
+        path = _parse_diff_path(line[4:])
+        if not path or scope.is_lockfile(path) or scope.is_test_file(path, multilang=multilang, test_globs=test_globs):
+            continue
+        if PurePosixPath(path).suffix.lower() in _CPP_PROD_EXTS:
+            return True
+    return False
 
 
 def _parse_diff_path(header_rest: str) -> str | None:
@@ -553,7 +576,10 @@ def propose_mutants(
     chunks = _split_diff_chunks(diff, MAX_DIFF_CHARS)
     if len(chunks) == 1:
         schema = mutant_schema(cap)
-        prompt = mutant_prompt(cap)
+        prompt = mutant_prompt(
+            cap,
+            include_cpp_guidance=_diff_has_cpp_prod(chunks[0], runner=runner, test_globs=test_globs),
+        )
         data = chat(prompt + chunks[0], schema, url, model, num_ctx=num_ctx, **kwargs)
         items = data.get("mutants")
         if not isinstance(items, list):
@@ -572,7 +598,10 @@ def propose_mutants(
         if sub_cap <= 0 or len(specs) >= cap:
             continue
         schema = mutant_schema(sub_cap)
-        prompt = mutant_prompt(sub_cap)
+        prompt = mutant_prompt(
+            sub_cap,
+            include_cpp_guidance=_diff_has_cpp_prod(chunk, runner=runner, test_globs=test_globs),
+        )
         data = chat(prompt + chunk, schema, url, model, num_ctx=num_ctx, **kwargs)
         items = data.get("mutants")
         if not isinstance(items, list):

@@ -125,6 +125,10 @@ def run_tests(work: Path, test_cmd: str, env=None, *, changed=(), timeout: float
         from mark_skeptic import generic_observer
         return generic_observer.observe(work, test_cmd, timeout, env, changed=changed,
                                         build_cmd=build_cmd, build_timeout=build_timeout)
+    if runner == "ctest":
+        from mark_skeptic import ctest_observer
+        return ctest_observer.observe(work, test_cmd, timeout, env, changed=changed,
+                                      build_cmd=build_cmd, build_timeout=build_timeout)
     if runner == "junit":
         from mark_skeptic import junit_observer
         return junit_observer.observe(work, test_cmd, timeout, env, changed=changed,

@@ -6,9 +6,11 @@ import posixpath
 from enum import Enum, auto
 from pathlib import Path, PurePosixPath
 
-from mark_skeptic import js_hygiene, scope
+from mark_skeptic import cpp_hygiene, js_hygiene, scope
 
 _JS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx")
+_CPP = (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp")
+_CPP_PROD = (*_CPP, ".inl")
 _STATIC = {"setup.py", "sw.js", "service-worker.js"}
 _AUDITS = {"static_audit", "repo_hygiene", "packaging", "manifest", "schema", "service_worker"}
 
@@ -28,7 +30,7 @@ def _regular(work: Path, path: str) -> bool:
 def check(work: Path, changed: tuple[str, ...], *, test_globs: tuple[str, ...] = ()) -> tuple[str, ...]:
     tests, production = [], set()
     for path in changed:
-        if not path.endswith((".py", *_JS)) or not _regular(work, path):
+        if not path.endswith((".py", *_JS, *_CPP_PROD)) or not _regular(work, path):
             continue
         if scope.is_test_file(path, multilang=True, test_globs=test_globs):
             tests.append(path)
@@ -40,15 +42,19 @@ def check(work: Path, changed: tuple[str, ...], *, test_globs: tuple[str, ...] =
         return ()
 
     javascript = {p for p in production if p.endswith(_JS)}
+    cpp_prod = {p for p in production if p.endswith(_CPP_PROD)}
     findings = []
     for test in sorted(tests):
         stem = PurePosixPath(test).stem.removeprefix("test_").removesuffix("_test")
         audit = stem.removesuffix(".test").removesuffix(".spec").replace("-", "_") in _AUDITS
         if test.endswith(".py"):
             lines = _python_lines((work / test).read_bytes(), test, production, audit)
-        elif javascript and not audit:
+        elif test.endswith(_JS) and javascript and not audit:
             text = (work / test).read_text(encoding="utf-8", errors="replace")
             lines = js_hygiene.assertion_lines(text, test, javascript)
+        elif test.endswith(_CPP) and cpp_prod and not audit:
+            text = (work / test).read_text(encoding="utf-8", errors="replace")
+            lines = cpp_hygiene.source_read_lines(text, test, cpp_prod)
         else:
             continue
         findings.extend(f"test hygiene: source-inspection assertion in {test}:{n}" for n in sorted(set(lines)))

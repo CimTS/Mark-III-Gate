@@ -30,7 +30,7 @@ from mark_skeptic.models import EXIT_CODES, Evidence, GateResult, IdentityResult
 from mark_skeptic.report import report_name, write_report
 from mark_skeptic.verdict import decide
 
-RUNNERS = ("auto", "pytest", "node", "java", "godot", "unity", "junit", "tap", "generic")
+RUNNERS = ("auto", "pytest", "node", "java", "godot", "unity", "ctest", "junit", "tap", "generic")
 NODE_TEST_SUFFIXES = (".test.mjs", ".test.js", ".test.cjs")
 JAVA_CMD_NAMES = frozenset({"gradle", "gradlew", "gradlew.bat", "mvn", "mvnw", "mvnw.cmd"})
 JAVA_GRADLE_MARKERS = ("gradlew", "build.gradle", "build.gradle.kts")
@@ -39,6 +39,7 @@ GODOT_CMD_NAMES = frozenset({"godot", "godot4", "gdtest.sh", "run_gd_tests.sh"})
 GODOT_WRAPPERS = ("tools/gdtest.sh", "tools/run_gd_tests.sh")
 UNITY_CMD_NAMES = frozenset({"unity", "unity-editor", "unity.exe"})
 UNITY_WRAPPERS = ("tools/unity-test.sh", "tools/run_unity_tests.sh", "tools/test_unity.sh")
+CTEST_CMD_NAMES = frozenset({"ctest", "ctest.exe"})
 _SHELL_WRAPPERS = frozenset({"bash", "sh", "zsh", "env"})
 
 
@@ -252,6 +253,21 @@ def _is_unity_cmd(test_cmd: str | None) -> bool:
     return False
 
 
+def _is_ctest_cmd(test_cmd: str | None) -> bool:
+    if not test_cmd:
+        return False
+    try:
+        args = shlex.split(test_cmd)
+    except ValueError:
+        return False
+    if not args:
+        return False
+    if Path(args[0]).name.lower() in CTEST_CMD_NAMES:
+        return True
+    wrapped = _first_wrapped_arg(args)
+    return bool(wrapped and Path(wrapped).name.lower() in CTEST_CMD_NAMES)
+
+
 def _has_godot_markers(work: Path) -> bool:
     return (work / "project.godot").is_file()
 
@@ -280,6 +296,8 @@ def select_runner(requested: str, changed, test_cmd: str | None, work: Path | No
             return "godot"
         if _is_unity_cmd(test_cmd):
             return "unity"
+        if _is_ctest_cmd(test_cmd):
+            return "ctest"
         if nunit_xml and str(nunit_xml).strip():
             return "unity"
         if junit_dir and str(junit_dir).strip():
@@ -450,13 +468,13 @@ def pipeline(args, root: Path) -> Evidence:
         test_cmd = args.test_cmd or default_godot_cmd(work, ident.changed, test_globs=test_globs)
     elif runner == "unity":
         test_cmd = args.test_cmd or default_unity_cmd(work, ident.changed, test_globs=test_globs)
-    elif runner in ("generic", "junit", "tap"):
+    elif runner in ("generic", "junit", "tap", "ctest"):
         test_cmd = args.test_cmd or ""
     else:
         test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python, test_globs=test_globs)
     if args.no_gate:
         gate_res = GateResult(False, detail="skipped")
-    elif runner in ("generic", "junit", "tap") and not args.gate_cmd and not test_cmd:
+    elif runner in ("generic", "junit", "tap", "ctest") and not args.gate_cmd and not test_cmd:
         gate_res = GateResult(True, False, 0, None, f"{runner} runner needs --test-cmd")
     else:
         if args.gate_cmd:
@@ -469,7 +487,7 @@ def pipeline(args, root: Path) -> Evidence:
             cmd = default_godot_gate_cmd(work) or test_cmd
         elif runner == "unity":
             cmd = default_unity_gate_cmd(work) or test_cmd
-        elif runner in ("generic", "junit", "tap"):
+        elif runner in ("generic", "junit", "tap", "ctest"):
             cmd = test_cmd
         else:
             cmd = f"{shlex.quote(args.python)} -m pytest -q -p no:cacheprovider"
@@ -490,7 +508,7 @@ def pipeline(args, root: Path) -> Evidence:
                               runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
                               build_timeout=build_timeout, junit_dir=args.junit_dir,
                               nunit_xml=args.nunit_xml)
-    elif runner in ("generic", "junit", "tap"):
+    elif runner in ("generic", "junit", "tap", "ctest"):
         red = RedFirstResult(False, False, False, f"{runner} runner needs --test-cmd")
     elif runner == "java":
         red = RedFirstResult(False, False, False, "no Gradle/Maven build file in the repo and no --test-cmd")

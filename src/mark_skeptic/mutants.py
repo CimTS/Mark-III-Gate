@@ -80,7 +80,7 @@ _SHELL_EXTS = frozenset({".sh", ".bash", ".zsh", ".ksh", ".fish"})
 _YAML_EXTS = frozenset({".yml", ".yaml"})
 _SLASH_COMMENT_EXTS = frozenset({
     ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
-    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m", ".mm",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".inl", ".m", ".mm",
     ".rs", ".go",
     ".java", ".kt", ".kts", ".scala", ".groovy", ".gradle",
     ".cs", ".swift", ".dart", ".zig", ".php",
