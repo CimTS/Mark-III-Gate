@@ -101,6 +101,13 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
     tmp.mkdir(exist_ok=True)
     base_env = with_node_bin_path(work, {**os.environ, "TMPDIR": str(tmp), "PYTHONDONTWRITEBYTECODE": "1"})
     try:
+        if runner == "unreal":
+            from mark_skeptic import unreal_observer
+            res = unreal_observer.observe(work, gate_cmd, timeout, env=base_env,
+                                          build_cmd=build_cmd, build_timeout=build_timeout,
+                                          engine_dir=engine_dir)
+            return _structured_result(res, timeout, baseline_count)
+
         if build_cmd and build_cmd.strip():
             btimeout = timeout if build_timeout is None else build_timeout
             build_failed = run_build(work, build_cmd, btimeout, env=base_env)
@@ -124,13 +131,6 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
             from mark_skeptic import unity_observer
             res = unity_observer.observe(work, gate_cmd, timeout, env=base_env,
                                          nunit_xml=nunit_xml, junit_dir=junit_dir)
-            return _structured_result(res, timeout, baseline_count)
-
-        if runner == "unreal":
-            from mark_skeptic import unreal_observer
-            res = unreal_observer.observe(work, gate_cmd, timeout, env=base_env,
-                                          build_cmd=build_cmd, build_timeout=build_timeout,
-                                          engine_dir=engine_dir)
             return _structured_result(res, timeout, baseline_count)
 
         if runner == "junit":

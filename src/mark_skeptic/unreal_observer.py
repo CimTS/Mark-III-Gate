@@ -323,7 +323,7 @@ def observe(
     bwrap_bin = require_bwrap()
     work_res = work.resolve()
 
-    with tempfile.TemporaryDirectory(prefix="mark-unreal-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mark-unreal-", dir=work_res.parent) as tmp:
         scratch, out_dir, etc_dir = _prepare_sandbox_dirs(Path(tmp), work_res)
 
         if build_cmd and build_cmd.strip():

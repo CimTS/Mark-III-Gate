@@ -625,3 +625,50 @@ exit 0
     (real_dir / "index.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(_pass_payload()).encode("utf-8"))
     (out_root / "automation").symlink_to(real_dir)
     assert obs.read_unreal_report(out_root / "automation" / "index.json", root=out_root) is None
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap not installed")
+def test_run_gate_unreal_runs_build_cmd_confined_and_uses_work_parent_scratch(tmp_path: Path, monkeypatch):
+    from mark_skeptic import gate as gate_mod
+
+    obs = _load_unreal_observer()
+    build_script = """#!/bin/sh
+set -eu
+test -f /opt/ue/Engine/Build/Build.version
+echo built > /work/Intermediate/built.ok
+exit 0
+"""
+    editor_script = """#!/bin/sh
+set -eu
+test -f /work/Intermediate/built.ok
+mkdir -p /out/automation
+printf '\\357\\273\\277{"succeeded":1,"succeededWithWarnings":0,"failed":0,"notRun":0,"inProcess":0,"tests":[{"fullTestPath":"FactoryProbe.Stamina.Pass","state":"Success","duration":0.01,"entries":[],"errors":0}]}\n' > /out/automation/index.json
+echo "**** TEST COMPLETE. EXIT CODE: 0 ****"
+exit 0
+"""
+    eng = _make_fake_engine(tmp_path, editor_script=editor_script)
+    build_sh = eng / "Engine" / "Build" / "BatchFiles" / "Linux" / "Build.sh"
+    build_sh.write_text(build_script)
+    build_sh.chmod(0o755)
+    nvme_root = tmp_path / "nvme-root"
+    work = nvme_root / "repo"
+    work.mkdir(parents=True)
+
+    seen_dirs: list[object] = []
+    real_tmpdir = obs.tempfile.TemporaryDirectory
+
+    def _spy_tmpdir(*args, **kwargs):
+        seen_dirs.append(kwargs.get("dir"))
+        return real_tmpdir(*args, **kwargs)
+
+    monkeypatch.setattr(obs.tempfile, "TemporaryDirectory", _spy_tmpdir)
+    res = gate_mod.run_gate(
+        work,
+        "/opt/ue/Engine/Binaries/Linux/UnrealEditor-Cmd",
+        timeout=30,
+        runner="unreal",
+        build_cmd="/opt/ue/Engine/Build/BatchFiles/Linux/Build.sh",
+        engine_dir=str(eng),
+    )
+    assert res.passed, res.detail
+    assert seen_dirs == [work.resolve().parent]
