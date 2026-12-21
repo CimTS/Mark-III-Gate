@@ -1,7 +1,7 @@
 """Node.js test runner observer: 'node --test' with the TAP v13 reporter, parsed strictly.
 
 Only a well-formed TAP v13 stream whose summary counters agree with the test points and whose
-exit status agrees with the failures is credited. Leaf tests (not suites) form the case set.
+exit status agrees with the failures is credited. Case identity includes suite and skip status.
 A failing leaf is an "assertion" only when Node reports an assertion failure (AssertionError or
 ERR_ASSERTION). A failing leaf whose file could not be loaded or compiled (exitCode recorded),
 or that failed with a syntax, module or reference error, is never credited. Any other completed
@@ -41,7 +41,7 @@ class _Point:
     def __init__(self, indent, ok, num, desc, directive):
         self.indent, self.ok, self.num, self.desc, self.directive = indent, ok, num, desc, directive
         self.fields: dict[str, str] = {}
-        self.children = 0
+        self.parent: _Point | None = None
 
 
 def parse_tap(text: str):
@@ -53,7 +53,7 @@ def parse_tap(text: str):
     points: list[_Point] = []
     summary: dict[str, int] = {}
     plans: dict[int, int] = {}
-    counters: dict[int, int] = {}
+    groups: dict[int, list[_Point]] = {0: []}
     i = start + 1
     while i < len(lines):
         line = lines[i].rstrip("\r")
@@ -70,8 +70,9 @@ def parse_tap(text: str):
         m = _PLAN.match(line)
         if m:
             indent = len(m["indent"])
-            if indent in plans:
+            if indent in plans or indent < next(reversed(groups)):
                 return None
+            groups.setdefault(indent, [])
             plans[indent] = int(m["n"])
             continue
         m = _POINT.match(line)
@@ -84,9 +85,19 @@ def parse_tap(text: str):
             directive = d["dir"].upper()
             desc = desc[: d.start()]
         point = _Point(len(m["indent"]), m["ok"] == "ok", int(m["num"]), desc.strip(), directive)
-        counters[point.indent] = counters.get(point.indent, 0) + 1
-        if counters[point.indent] != point.num:
+        # Node emits a group's children and plan BEFORE the parent point.
+        # Closing that group frees its indentation for the next sibling suite.
+        depth = next(reversed(groups))
+        if depth > point.indent:
+            children = groups.pop(depth)
+            if plans.pop(depth, None) != len(children) or point.indent < next(reversed(groups)):
+                return None
+            for child in children:
+                child.parent = point
+        siblings = groups.setdefault(point.indent, [])
+        if len(siblings) + 1 != point.num:
             return None
+        siblings.append(point)
         points.append(point)
         j = i
         while j < len(lines) and not lines[j].strip():
@@ -107,9 +118,7 @@ def parse_tap(text: str):
             if j >= len(lines):
                 return None
             i = j + 1
-    if 0 not in plans or not points:
-        return None
-    if len([p for p in points if p.indent == 0]) != plans[0]:
+    if not points or len(groups) != 1 or plans.get(0) != len(groups[0]):
         return None
     if any(k not in summary for k in ("tests", "pass", "fail", "cancelled", "skipped", "todo")):
         return None
@@ -117,14 +126,21 @@ def parse_tap(text: str):
 
 
 def _leaves(points):
-    stack: list[_Point] = []
-    for p in points:
-        while stack and stack[-1].indent >= p.indent:
-            stack.pop()
-        for parent in stack:
-            parent.children += 1
-        stack.append(p)
-    return [p for p in points if not (p.fields.get("type") == "suite" or p.children > 0)]
+    # A test that contains subtests is itself counted by Node, unlike a suite.
+    return [p for p in points if p.fields.get("type") != "suite"]
+
+
+def _case_ids(points: list[_Point]) -> dict[_Point, str]:
+    ids: dict[_Point, str] = {}
+    occurrences: dict[tuple[str, str], int] = {}
+    for p in reversed(points):  # Parents precede children in reverse TAP order.
+        parent = ids[p.parent] if p.parent is not None else ""
+        key = (parent, p.desc)
+        occurrences[key] = occurrences.get(key, 0) + 1
+        # SKIP/TODO must not match a test that actually ran on the other tree.
+        identity = f"{parent}\0{p.desc}\0{occurrences[key]}\0{p.directive}"
+        ids[p] = hashlib.sha256(identity.encode()).hexdigest()
+    return ids
 
 
 def classify_tap(rc: int, text: str) -> CaseRun:
@@ -137,13 +153,12 @@ def classify_tap(rc: int, text: str) -> CaseRun:
     points, summary = parsed
     passed = failed = skipped = todo = 0
     failures: set[str] = set()
-    cases: set[str] = set()
-    occurrences: dict[str, int] = {}
-    for p in _leaves(points):
-        # Passing tests carry no location, so identify a case by its name only.
-        base = p.desc
-        occurrences[base] = occurrences.get(base, 0) + 1
-        cases.add(hashlib.sha256(f"{base}#{occurrences[base]}".encode()).hexdigest())
+    tests = _leaves(points)
+    if summary["tests"] != len(tests) or ("suites" in summary and summary["suites"] != len(points) - len(tests)):
+        return invalid
+    ids = _case_ids(points)
+    cases = {ids[p] for p in tests}
+    for p in tests:
         if p.directive == "SKIP":
             skipped += 1
             continue

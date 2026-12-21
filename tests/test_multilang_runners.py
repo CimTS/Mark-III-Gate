@@ -95,6 +95,56 @@ def test_tap_pass_with_skip_and_todo(tmp_path):
 
 
 @needs_node
+@pytest.mark.parametrize("directive", ["skip", "todo"])
+def test_red_first_rejects_assertion_replaced_by_skip(make_repo, directive):
+    from mark_skeptic import red_first
+
+    tests = (
+        'import { test } from "node:test";\n'
+        'import assert from "node:assert/strict";\n'
+        'import { enabled } from "../feature.mjs";\n'
+        'test("control", () => {});\n'
+        f'test("score", {{ {directive}: enabled }}, () => assert.ok(enabled));\n'
+    )
+    repo, base, _ = make_repo(
+        {"feature.mjs": "export const enabled = false;\n"},
+        {"feature.mjs": "export const enabled = true;\n", "tests/score.test.mjs": tests},
+    )
+    red = red_first.check(repo, base, ("feature.mjs", "tests/score.test.mjs"),
+                          "node --test tests/score.test.mjs", runner="node")
+    assert red.reverted_outcome == "assertion"
+    assert not red.red and "collection changed" in red.detail
+
+
+@needs_node
+def test_sibling_suites_validate_their_own_plans_and_case_names(tmp_path):
+    def collect(second):
+        write(tmp_path, "a.test.mjs",
+              'import { test, describe } from "node:test";\n'
+              'test("control", () => {});\n'
+              'describe("one", () => test("score", () => {}));\n'
+              f'describe("{second}", () => test("score", () => {{}}));\n')
+        return tap_run(tmp_path, ["a.test.mjs"])
+
+    rc, out = collect("two")
+    result = node_observer.classify_tap(rc, out)
+    assert result.ok and len(result.cases) == 3
+    assert result.cases != node_observer.classify_tap(*collect("renamed")).cases
+    assert not node_observer.classify_tap(rc, out.replace("    1..1", "    1..2", 1)).ok
+    assert not node_observer.classify_tap(rc, out.replace("# tests 3", "# tests 4")).ok
+
+
+@needs_node
+def test_tap_counts_test_with_subtests_and_unrelated_previous_test(tmp_path):
+    write(tmp_path, "a.test.mjs",
+          'import { test } from "node:test";\n'
+          'test("before", () => {});\n'
+          'test("parent", async t => { await t.test("child", () => {}); });\n')
+    result = node_observer.classify_tap(*tap_run(tmp_path, ["a.test.mjs"]))
+    assert result.ok and len(result.cases) == 3
+
+
+@needs_node
 def test_tap_only_skips_is_not_a_pass(tmp_path):
     write(tmp_path, "a.test.mjs", 'import { test } from "node:test";\ntest.skip("s", () => {});\n')
     rc, out = tap_run(tmp_path, ["a.test.mjs"])

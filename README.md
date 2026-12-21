@@ -173,8 +173,10 @@ The TAP v13 output is parsed strictly. The stream must start with `TAP version 1
 well-formed, consecutively numbered test points and plans, include the `# tests`, `# pass`,
 `# fail`, `# cancelled`, `# skipped` and `# todo` summary lines, have summary counters that
 agree with the test points, and have an exit status (0 or 1) that agrees with the failures.
-Anything else is an error, never red and never a mutant kill. Skipped and TODO tests never
-count as passes, and a run with only skips/todos gets no credit.
+Anything else is an error, never red and never a mutant kill. Each nested group has its
+own plan. Case matching includes the parent group and the SKIP or TODO directive, so
+skipping a previously failing test cannot establish a fix. A run with only skips/todos
+gets no credit.
 
 - **Red-first:** a failing test counts as red only when Node reports an assertion failure
   (`AssertionError` or `ERR_ASSERTION`). A file that failed to load or compile, or a
