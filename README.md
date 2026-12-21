@@ -3,9 +3,10 @@
 Mark III independently verifies a patch before you merge it or open a PR. It never trusts
 the author's claim that "tests pass". It checks the claim itself, in a scratch clone, and
 writes a deterministic verdict. It works natively on Python (`pytest`), Node.js
-(`node --test`), and Java/JUnit (Gradle / Maven JUnit XML), reads JUnit XML from any build
-that writes it (`--runner junit`) and TAP v13/v14 output (`--runner tap`), and can use any
-test command on other languages and test runners such as Rust (`cargo test`), Go
+(`node --test`), Java/JUnit (Gradle / Maven JUnit XML), Godot (`godot`), Unity (`unity`),
+Unreal Engine (`unreal` with `--engine-dir`), and CTest (`ctest`), reads JUnit XML from any
+build that writes it (`--runner junit`) and TAP v13/v14 output (`--runner tap`), and can use
+any test command on other languages and test runners such as Rust (`cargo test`), Go
 (`go test`), C# (`dotnet test`), C/C++ or shell tests. An optional `--build-cmd` compiles
 first, so compile errors are never mistaken for test failures.
 
@@ -112,12 +113,13 @@ mark-skeptic --base main --patch fix.patch \
   --no-llm --allow-deterministic-only
 ```
 
-Python tests run with the interpreter from `--python` (default `python3` on `PATH`), so run Mark III
-from an environment where your project and pytest are importable.
+Requires Python `>=3.11`. Python tests run with the interpreter from `--python` (default
+`python3` on `PATH`), so run Mark III from an environment where your project and pytest are
+importable.
 
 ## Test runners
 
-`--runner {auto,pytest,node,java,junit,tap,generic}` (default `auto`) chooses how the targeted
+`--runner {auto,pytest,node,java,godot,unity,unreal,ctest,junit,tap,generic}` (default `auto`) chooses how the targeted
 tests are run and judged for red-first and mutants, and which default gate is used. For `java`,
 `junit` and `tap`, the full-suite gate uses the same structured observer as the targeted tests.
 For `node`, a `node` gate command is judged by the Node observer. For other runners, the gate is
@@ -128,6 +130,10 @@ judged by its exit status (and pytest-style `N passed` summary when `--baseline-
 | `pytest` | Python projects | pytest observer: verified assertions, per-case records |
 | `node` | JavaScript / ESM / CommonJS with `node --test` | strict TAP v13 parser |
 | `java` | Java / JVM projects (Gradle, Maven, JUnit XML) | strict fresh JUnit XML observer |
+| `godot` | Godot projects (GdUnit4 / GUT / JUnit XML) | strict Godot CLI / fresh JUnit XML observer |
+| `unity` | Unity projects (NUnit3 XML via `--nunit-xml` / JUnit XML) | strict fresh NUnit3 / JUnit XML observer |
+| `unreal` | Unreal Engine projects (confined in `bwrap` with `--engine-dir`) | strict UE Automation `index.json` observer |
+| `ctest` | CMake / CTest C/C++ projects | strict CTest JUnit XML observer |
 | `junit` | any build or language that writes JUnit XML, via `--test-cmd` | strict fresh JUnit XML observer |
 | `tap` | any runner that prints TAP v13/v14, via `--test-cmd` | strict TAP v13/v14 parser |
 | `generic` | any other language or test runner, via `--test-cmd` | exit status of `--test-cmd` (plus post-build signals, see below) |

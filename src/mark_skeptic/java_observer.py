@@ -50,28 +50,40 @@ def _is_standard_report_dir(rel_parts: tuple[str, ...]) -> bool:
 
 
 def discover_report_xmls(work: Path, extra_dirs: Iterable[Path] = ()) -> list[Path]:
-    """Locate JUnit XML files under standard Gradle/Maven report dirs (and optional extra_dirs)."""
+    """Locate non-symlink JUnit XML files under standard Gradle/Maven report dirs (and optional extra_dirs)."""
     root = work.resolve()
     found: set[Path] = set()
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         cur = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _SKIP_DIRS and not (cur / d).is_symlink()
+        ]
         try:
             rel = cur.relative_to(root).parts
         except ValueError:
             continue
         if _is_standard_report_dir(rel):
             for name in filenames:
-                if name.lower().endswith(".xml"):
-                    found.add((cur / name).resolve())
-    for p in junit_observer.discover_xmls_in_dirs(extra_dirs):
+                if not name.lower().endswith(".xml"):
+                    continue
+                cand = cur / name
+                if cand.is_symlink():
+                    continue
+                try:
+                    resolved = cand.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if resolved.is_relative_to(root) and resolved.is_file():
+                    found.add(resolved)
+    for p in junit_observer.discover_xmls_in_dirs(extra_dirs, root=root):
         found.add(p)
     return sorted(found)
 
 
 def clean_reports(work: Path, extra_dirs: Iterable[Path] = ()) -> None:
     """Remove pre-existing JUnit XML reports before launching a test command."""
-    junit_observer.clean_xmls(discover_report_xmls(work, extra_dirs))
+    junit_observer.clean_xmls(discover_report_xmls(work, extra_dirs), root=work)
 
 
 def _is_verified_assertion(test_name: str, failure_el: ET.Element) -> bool:

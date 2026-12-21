@@ -111,17 +111,21 @@ def _extract_count(text: str, pattern: str) -> int | None:
 def _discover_godot_xmls(work: Path, extra_dirs: Sequence[Path]) -> list[Path]:
     root = work.resolve()
     found: set[Path] = set()
-    for p in junit_observer.discover_xmls_in_dirs(extra_dirs):
+    for p in junit_observer.discover_xmls_in_dirs(extra_dirs, root=root):
         found.add(p)
     reports = root / "reports"
-    if reports.is_dir():
-        for cand in reports.glob("report_*/results.xml"):
-            if cand.is_file():
-                resolved = cand.resolve()
-                try:
-                    resolved.relative_to(root)
-                except ValueError:
-                    continue
+    if not reports.is_symlink() and reports.is_dir():
+        for sub in reports.iterdir():
+            if sub.is_symlink() or not sub.is_dir() or not sub.name.startswith("report_"):
+                continue
+            cand = sub / "results.xml"
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            try:
+                resolved = cand.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if resolved.is_relative_to(root) and resolved.is_file():
                 found.add(resolved)
     return sorted(found)
 
@@ -299,11 +303,13 @@ def _parse_gdunit_cli(
                 summary_valid = False
             if summary_failed is not None and summary_failed > 0:
                 summary_valid = False
-        elif summary_failed is not None or summary_errors is not None:
+        elif (
+            (summary_failed is not None or summary_errors is not None)
+            and (summary_failed or 0) + (summary_errors or 0) < failed
+        ):
             # GdUnit4 uses soft assertions, so Overall Summary counts total
             # failed assertions and runtime errors across all failing cases.
-            if (summary_failed or 0) + (summary_errors or 0) < failed:
-                summary_valid = False
+            summary_valid = False
     return (summary_valid, cases, passed, failed, errored, skipped, summary_failed, summary_errors)
 
 
@@ -508,14 +514,14 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
     extra_dirs = junit_observer.resolve_report_dirs(
         work, merged, (junit_dir,) if junit_dir else (), env_fallback_only=True,
     )
-    junit_observer.clean_xmls(_discover_godot_xmls(work, extra_dirs))
+    junit_observer.clean_xmls(_discover_godot_xmls(work, extra_dirs), root=work)
     built = False
     if build_cmd and build_cmd.strip():
         btimeout = timeout if build_timeout is None else build_timeout
         failed = run_build(work, build_cmd, btimeout, merged)
         if failed is not None:
             return failed
-        junit_observer.clean_xmls(_discover_godot_xmls(work, extra_dirs))
+        junit_observer.clean_xmls(_discover_godot_xmls(work, extra_dirs), root=work)
         built = True
 
     floor_ns = junit_observer.mtime_floor_ns(work)
@@ -529,13 +535,20 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
     if xml_paths:
         xml_docs: list[tuple[str, bytes]] = []
         total_bytes = 0
+        work_res = work.resolve()
         for xml_path in xml_paths:
+            if xml_path.is_symlink():
+                return CaseRun(proc.rc, clean_out, "incomplete")
             try:
-                st = xml_path.stat()
+                resolved = xml_path.resolve(strict=True)
+                if not resolved.is_relative_to(work_res):
+                    return CaseRun(proc.rc, clean_out, "incomplete")
+                st = resolved.stat()
                 if st.st_mtime_ns < floor_ns:
                     return CaseRun(proc.rc, clean_out, "incomplete")
-                data = xml_path.read_bytes()
-            except OSError:
+                with resolved.open("rb") as fh:
+                    data = fh.read(_LIMIT - total_bytes + 1)
+            except (OSError, RuntimeError):
                 return CaseRun(proc.rc, clean_out, "incomplete")
             total_bytes += len(data)
             if total_bytes > _LIMIT:

@@ -33,13 +33,15 @@ mark-skeptic --base <base-ref> --head HEAD \
   --no-llm --allow-deterministic-only
 ```
 
-`--runner {auto,pytest,node,java,junit,tap,generic}` (default `auto`) picks `pytest` when
-`--test-cmd` invokes pytest, `node` when `--test-cmd` starts with `node`, `java` when
-`--test-cmd` invokes `gradle`/`./gradlew`/`mvn`/`./mvnw`, `junit` when any other `--test-cmd`
-is combined with `--junit-dir`, and `generic` for any other `--test-cmd`. Without
-`--test-cmd`, it falls back to changed test files (Python, Node, Java) and Gradle/Maven build
-files. `tap` is never picked automatically. Pass `--runner` explicitly in mixed repositories,
-because changed Python or Node tests win when no `--test-cmd` is given.
+`--runner {auto,pytest,node,java,godot,unity,unreal,ctest,junit,tap,generic}` (default `auto`)
+picks `pytest` when `--test-cmd` invokes pytest, `node` when `--test-cmd` starts with `node`,
+`java` when `--test-cmd` invokes `gradle`/`./gradlew`/`mvn`/`./mvnw`, `godot`/`unity` when
+`--test-cmd` invokes those runners, `junit` when any other `--test-cmd` is combined with
+`--junit-dir`, and `generic` for any other `--test-cmd`. Without `--test-cmd`, it falls back
+to changed test files (Python, Node, Java, Godot, Unity) and project markers. `tap`, `ctest`,
+and `unreal` (which also requires `--engine-dir`) are selected explicitly. Pass `--runner`
+explicitly in mixed repositories, because changed Python or Node tests win when no `--test-cmd`
+is given.
 
 ```bash
 # Node.js: targeted tests default to the changed node test files; default gate is node --test
@@ -69,9 +71,11 @@ mark-skeptic --base <base-ref> --head HEAD --test-cmd 'cargo test' \
   --allowed-globs 'src/*' 'tests/*' --no-llm --allow-deterministic-only
 ```
 
-Optional flags: `--build-timeout S` (default: `--test-timeout`), `--test-globs GLOB ...`
-(replaces the test-file heuristics, so a file counts as a test only if it matches) and
-`--mutant-workers N` (1..16, default 4). Test files are recognised across languages by path
+Optional flags: `--build-timeout S` (default: `--test-timeout`), `--engine-dir DIR`
+(required for `--runner unreal`, mounted read-only at `/opt/ue` inside `bwrap`),
+`--nunit-xml PATH` (for `--runner unity`), `--test-globs GLOB ...` (replaces the test-file
+heuristics, so a file counts as a test only if it matches) and `--mutant-workers N` (1..16,
+default 4). Test files are recognised across languages by path
 (`tests/`, `*_test.go`, `AddTest.cpp`, `MyApp.Tests/`, `test_*.gd`, ...). Tests written inside
 a production file, such as Rust `#[cfg(test)]` in `src/lib.rs`, count as production code, so
 keep them in separate test files for red-first.

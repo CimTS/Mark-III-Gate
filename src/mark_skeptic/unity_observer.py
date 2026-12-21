@@ -133,18 +133,30 @@ def _safe_floor_ns(target_dir: Path, fallback_work: Path) -> int:
 def _snapshot_xmls(roots: Sequence[Path], *, skip_dirs: frozenset[str]) -> dict[Path, tuple[int, int]]:
     snap: dict[Path, tuple[int, int]] = {}
     for base in roots:
-        if not base.is_dir():
+        if base.is_symlink() or not base.is_dir():
             continue
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        try:
+            base_res = base.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base_res, followlinks=False):
             cur = Path(dirpath)
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in skip_dirs and not (cur / d).is_symlink()
+            ]
             for name in filenames:
                 if not name.lower().endswith(".xml"):
                     continue
-                p = (cur / name).resolve()
+                cand = cur / name
+                if cand.is_symlink():
+                    continue
                 try:
+                    p = cand.resolve(strict=True)
+                    if not p.is_relative_to(base_res):
+                        continue
                     st = p.stat()
-                except OSError:
+                except (OSError, RuntimeError):
                     continue
                 snap[p] = (st.st_mtime_ns, st.st_size)
     return snap
@@ -330,7 +342,7 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
     explicit_junit_dirs = False
 
     if explicit_target is not None:
-        if explicit_target.is_file() and _is_under_any(explicit_target, safe_clean_roots):
+        if not explicit_target.is_symlink() and explicit_target.is_file() and _is_under_any(explicit_target, safe_clean_roots):
             try:
                 explicit_target.unlink(missing_ok=True)
             except OSError:
@@ -364,7 +376,7 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
     xml_docs: list[tuple[str, bytes]] = []
     total_bytes = 0
     if explicit_target is not None:
-        if not explicit_target.is_file():
+        if explicit_target.is_symlink() or not explicit_target.is_file():
             return CaseRun(proc.rc, proc.out, "incomplete")
         try:
             st = explicit_target.stat()
@@ -372,7 +384,8 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
                 return CaseRun(proc.rc, proc.out, "incomplete")
             if pre_stat is not None and (st.st_mtime_ns, st.st_size) == pre_stat:
                 return CaseRun(proc.rc, proc.out, "incomplete")
-            data = explicit_target.read_bytes()
+            with explicit_target.open("rb") as fh:
+                data = fh.read(_LIMIT + 1)
         except OSError:
             return CaseRun(proc.rc, proc.out, "incomplete")
         if len(data) > _LIMIT:
@@ -387,7 +400,8 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
             if size > _LIMIT:
                 return CaseRun(proc.rc, proc.out, "incomplete")
             try:
-                data = xml_path.read_bytes()
+                with xml_path.open("rb") as fh:
+                    data = fh.read(_LIMIT - total_bytes + 1)
             except OSError:
                 continue
             if not explicit_junit_dirs and b"<test-run" not in data:

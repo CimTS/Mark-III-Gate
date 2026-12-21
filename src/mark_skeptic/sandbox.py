@@ -96,11 +96,34 @@ def expose_node_modules(src: Path, work: Path) -> tuple[str, ...]:
     return tuple(linked)
 
 
+def _slot_manifest(work: Path) -> Path:
+    return work.parent / f".{work.name}.{_LINKED_MANIFEST}"
+
+
+def has_linked_node_modules_manifest(work: Path) -> bool:
+    """True when work has a linked node_modules manifest (git scratch clone or mutant/control slot)."""
+    return (work / ".git" / _LINKED_MANIFEST).is_file() or _slot_manifest(work).is_file()
+
+
+def record_slot_node_modules(slot: Path, linked: Sequence[str]) -> None:
+    """Record linked node_modules paths for a .git-less mutant or control copy."""
+    if not linked:
+        return
+    _slot_manifest(slot).write_text("\n".join(linked) + "\n", encoding="utf-8")
+
+
+def clear_slot_node_modules(slot: Path) -> None:
+    """Remove any sidecar linked node_modules manifest for a mutant or control copy."""
+    _slot_manifest(slot).unlink(missing_ok=True)
+
+
 def linked_node_modules(work: Path) -> tuple[str, ...]:
     """Return repo-relative POSIX paths of node_modules symlinks created in work."""
     manifest = work / ".git" / _LINKED_MANIFEST
     if not manifest.is_file():
-        return ()
+        manifest = _slot_manifest(work)
+        if not manifest.is_file():
+            return ()
     return tuple(line for line in manifest.read_text(encoding="utf-8").splitlines() if line)
 
 
@@ -264,7 +287,8 @@ def prepare(repo: str | Path, base: str, root: Path, *, head: str | None = None,
             return fail(f"head {head!r} is not a commit in the repository")
         if head_sha == base_sha:
             return fail("head equals base: nothing to verify")
-    c = run(["git", "clone", "--no-hardlinks", "--quiet", "--no-checkout", str(src.resolve()), str(work)],
+    c = run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+             "clone", "--no-hardlinks", "--quiet", "--no-checkout", str(src.resolve()), str(work)],
             cwd=root, timeout=CLONE_TIMEOUT)
     if not c.ok:
         return fail(f"clone failed: {_short(c.out)}")

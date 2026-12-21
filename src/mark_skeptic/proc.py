@@ -1,6 +1,8 @@
 """One subprocess helper: bounded, captured, never raises on timeout."""
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -30,24 +32,47 @@ class Proc:
 def run(cmd: Sequence[str], cwd, timeout: float, env: Mapping[str, str] | None = None,
         *, pass_fds: tuple[int, ...] = ()) -> Proc:
     exec_cmd: Sequence[str] = cmd
-    if cmd and cmd[0] != "git" and cwd is not None:
+    cmd0 = Path(cmd[0]).name if cmd else ""
+    if cmd and cmd[0] != "git" and cmd0 != "bwrap" and cwd is not None:
         cwd_path = Path(cwd)
-        if (cwd_path / ".git" / "mark-skeptic-node-modules").is_file():
-            from mark_skeptic.sandbox import readonly_node_modules_argv
+        from mark_skeptic.sandbox import has_linked_node_modules_manifest, readonly_node_modules_argv
+        if has_linked_node_modules_manifest(cwd_path):
             wrapped = readonly_node_modules_argv(cwd_path, cmd)
             if wrapped is None:
                 return Proc(127, "mark-skeptic: read-only node_modules isolation unavailable (bwrap missing or broken link)")
             exec_cmd = wrapped
     try:
-        p = subprocess.run(list(exec_cmd), check=False, cwd=cwd, env=None if env is None else dict(env),
-                           pass_fds=pass_fds, capture_output=True, text=True, errors="replace",
-                           timeout=timeout, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        return Proc(TIMEOUT_RC, out)
+        proc = subprocess.Popen(
+            list(exec_cmd),
+            cwd=cwd,
+            env=None if env is None else dict(env),
+            pass_fds=pass_fds,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            start_new_session=(os.name == "posix"),
+        )
     except OSError as exc:
         return Proc(127, f"{type(exc).__name__}: {exc}")
-    return Proc(p.returncode, (p.stdout or "") + (p.stderr or ""))
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        else:
+            proc.kill()
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        return Proc(TIMEOUT_RC, stdout or "")
+    return Proc(proc.returncode, (stdout or "") + (stderr or ""))
 
 
 def git(work: Path | str, *args: str, timeout: float = GIT_TIMEOUT, env: Mapping[str, str] | None = None) -> Proc:
