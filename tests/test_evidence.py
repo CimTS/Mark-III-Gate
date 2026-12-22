@@ -285,3 +285,27 @@ def test_unittest_assert_raises_with_forged_raise_assertionerror_is_rejected(mak
     assert rc == 1, out
     assert "lacks a verified behavioral failure" in report
     assert "reverted outcome assertion" not in report
+
+
+def test_symlinked_repo_path_classifies_assertion_and_callfail(tmp_path):
+    from mark_skeptic.evidence import observe
+
+    real = tmp_path / "real_repo"
+    real.mkdir()
+    (real / "checks_assert.py").write_text(
+        "def test_assert_fail():\n"
+        "    assert 1 == 2\n"
+    )
+    (real / "checks_key.py").write_text(
+        "def test_key_error():\n"
+        "    d = {}\n"
+        "    assert d['missing'] == 1\n"
+    )
+    link = tmp_path / "linked_repo"
+    link.symlink_to(real, target_is_directory=True)
+
+    res_assert = observe(link, "python3 -m pytest -q checks_assert.py", timeout=30)
+    assert res_assert.outcome == "assertion"
+
+    res_callfail = observe(link, "python3 -m pytest -q checks_key.py", timeout=30)
+    assert res_callfail.outcome == "callfail"
