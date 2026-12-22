@@ -14,7 +14,7 @@ from mark_skeptic.red_first import _reverted_error_hint
 from mark_skeptic.sandbox import with_node_bin_path
 
 GATE_TIMEOUT = 900
-PASSED_RE = re.compile(r"\b(\d+) passed\b")
+PASSED_RE = re.compile(r"(?<!subtests\s)\b(\d+) passed\b(?!\s+subtests\b)")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _HOST_PATH_RE = re.compile(r"/(?:home|Users|tmp|var/folders)/[^\s'\":,)\]]+")
 _GDUNIT_FAIL_RE = re.compile(
@@ -78,17 +78,20 @@ def _structured_result(res: CaseRun, timeout: float, baseline_count: int | None,
         return GateResult(True, False, 0, None, f"gate timed out after {timeout:.0f}s")
     if not res.ok:
         base = f"gate failed (rc={res.rc}, outcome={res.outcome})"
-        hint = _gate_failure_summary(res.out)
+        hint = res.detail or _gate_failure_summary(res.out)
         detail = f"{base}; failed: {hint}" if hint else base
         return GateResult(True, False, 0, None, detail)
     n = len(res.cases) if count is None else count
+    sub_passed = res.subtests.passed
+    sub_note = f", {sub_passed} subtests passed" if sub_passed else ""
     if baseline_count is not None:
         dropped = max(0, baseline_count - n)
         if dropped:
+            suffix = f" ({sub_passed} subtests passed)" if sub_passed else ""
             return GateResult(True, False, dropped, n,
-                              f"{n} passed, below the baseline of {baseline_count}")
-        return GateResult(True, True, 0, n, f"{n} passed (baseline {baseline_count})")
-    return GateResult(True, True, 0, n, f"gate passed ({n} passed)")
+                              f"{n} passed, below the baseline of {baseline_count}{suffix}")
+        return GateResult(True, True, 0, n, f"{n} passed (baseline {baseline_count}{sub_note})")
+    return GateResult(True, True, 0, n, f"gate passed ({n} passed{sub_note})")
 
 
 def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
@@ -155,6 +158,13 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
                 parsed = node_observer.parse_tap(res.out) if res.ok else None
                 node_count = parsed[1]["pass"] if parsed is not None else len(res.cases)
                 return _structured_result(res, timeout, baseline_count, count=node_count)
+
+        if runner == "pytest":
+            from mark_skeptic import evidence
+            if evidence.split_pytest_cmd(gate_cmd) is not None:
+                res = evidence.observe(work, gate_cmd, timeout, env=base_env,
+                                       allow_skipped=True, allow_deselected=True)
+                return _structured_result(res, timeout, baseline_count)
 
         shell = shutil.which("bash") or "sh"
         p = run([shell, "-c", gate_cmd], cwd=work, timeout=timeout, env=base_env)

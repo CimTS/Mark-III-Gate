@@ -338,7 +338,10 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
     finally:
         restore(work)
     n = len(restored.cases)
-    detail = "" if restored.ok else "targeted tests did not complete cleanly on the patched tree"
+    detail = "" if restored.ok else (
+        f"targeted tests did not complete cleanly on the patched tree ({restored.detail})"
+        if restored.detail else "targeted tests did not complete cleanly on the patched tree"
+    )
     if reverted is None:
         return RedFirstResult(False, False, restored.ok, detail or "no production file in the patch", "", n)
     got = reverted.outcome
@@ -373,7 +376,7 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
                 "reverted run lacks a verified behavioral failure (setup, import, "
                 "collection, deselection or unsupported runner)"
             )
-        hint = _reverted_error_hint(reverted.out)
+        hint = reverted.detail or _reverted_error_hint(reverted.out)
         msg = f"{base_msg}; cause: {hint}" if hint else base_msg
         return RedFirstResult(True, False, restored.ok, msg, got, n)
     if restored.ok and reverted.cases != restored.cases:
