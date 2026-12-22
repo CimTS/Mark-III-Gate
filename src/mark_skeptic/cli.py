@@ -488,8 +488,28 @@ def pipeline(args, root: Path) -> Evidence:
         test_cmd = args.test_cmd or ""
     else:
         test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python, test_globs=test_globs)
+
+    if test_cmd:
+        red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout,
+                              runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
+                              build_timeout=build_timeout, junit_dir=args.junit_dir,
+                              nunit_xml=args.nunit_xml, engine_dir=args.engine_dir)
+        red_first.restore(work)
+    elif runner in ("generic", "junit", "tap", "ctest", "unreal"):
+        red = RedFirstResult(False, False, False, f"{runner} runner needs --test-cmd")
+    elif runner == "java":
+        red = RedFirstResult(False, False, False, "no Gradle/Maven build file in the repo and no --test-cmd")
+    elif runner == "godot":
+        red = RedFirstResult(False, False, False, "no Godot test runner found in the repo and no --test-cmd")
+    elif runner == "unity":
+        red = RedFirstResult(False, False, False, "unity runner needs --test-cmd or a unity test wrapper")
+    else:
+        red = RedFirstResult(False, False, False, "no test files in the patch and no --test-cmd")
+
+    # Inapplicable checks (e.g. test-only patches) still need full-suite evidence.
+    red_first_ok = red.red and red.green
     if args.no_gate:
-        gate_res = GateResult(False, detail="skipped")
+        gate_res = GateResult(False, detail="--no-gate")
     elif runner in ("generic", "junit", "tap", "ctest", "unreal") and not args.gate_cmd and not test_cmd:
         gate_res = GateResult(True, False, 0, None, f"{runner} runner needs --test-cmd")
     else:
@@ -513,6 +533,8 @@ def pipeline(args, root: Path) -> Evidence:
             gate_res = GateResult(True, False, 0, None, "godot runner needs --gate-cmd or a Godot test wrapper")
         elif runner == "unity" and not cmd:
             gate_res = GateResult(True, False, 0, None, "unity runner needs --test-cmd or a unity test wrapper")
+        elif red.applicable and not red_first_ok:
+            gate_res = GateResult(False, detail="red-first failed")
         else:
             gate_res = gate.run_gate(work, cmd, timeout=args.gate_timeout,
                                      baseline_count=args.baseline_count, runner=runner,
@@ -520,27 +542,11 @@ def pipeline(args, root: Path) -> Evidence:
                                      junit_dir=args.junit_dir, nunit_xml=args.nunit_xml,
                                      engine_dir=args.engine_dir)
             red_first.restore(work)
-    if test_cmd:
-        red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout,
-                              runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
-                              build_timeout=build_timeout, junit_dir=args.junit_dir,
-                              nunit_xml=args.nunit_xml, engine_dir=args.engine_dir)
-    elif runner in ("generic", "junit", "tap", "ctest", "unreal"):
-        red = RedFirstResult(False, False, False, f"{runner} runner needs --test-cmd")
-    elif runner == "java":
-        red = RedFirstResult(False, False, False, "no Gradle/Maven build file in the repo and no --test-cmd")
-    elif runner == "godot":
-        red = RedFirstResult(False, False, False, "no Godot test runner found in the repo and no --test-cmd")
-    elif runner == "unity":
-        red = RedFirstResult(False, False, False, "unity runner needs --test-cmd or a unity test wrapper")
-    else:
-        red = RedFirstResult(False, False, False, "no test files in the patch and no --test-cmd")
+
     found = ()
     gate_ok = args.no_gate or gate_res.passed
-    candidate_ok = gate_ok and red.applicable and red.green
+    candidate_ok = gate_ok and red.applicable and red_first_ok
     if want_llm and not candidate_ok:
-        # The candidate already fails its gate or its patched tests: mutants would only run
-        # against a failing control. Skip the LLM call; the verdict stays driven by that failure.
         llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", skipped="candidate checks failed")
     elif want_llm:
         # Only changed production files: test edits between retries must not change the proposal prompt.

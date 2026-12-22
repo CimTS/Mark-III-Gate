@@ -119,7 +119,8 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     weak = list(ev.hygiene)
     gate = ev.gate
     if gate is None or not gate.ran:
-        notes.append("full-suite gate skipped (--no-gate)")
+        reason = one_line(gate.detail) if gate else ""
+        notes.append("full-suite gate skipped" + (f" ({reason})" if reason else ""))
     elif not gate.passed:
         weak.append(f"gate did not pass: {one_line(gate.detail)}")
     elif gate.dropped:
