@@ -19,6 +19,20 @@ PROD = "pkg/math_ops.py"
 PROD_HASH = hashlib.sha256(PROD.encode()).hexdigest()
 
 
+def _has_native_subtests() -> bool:
+    try:
+        import _pytest.subtests  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+# pytest 8 has no native subtests fixture; those tests only apply to pytest 9+.
+needs_native_subtests = pytest.mark.skipif(
+    not _has_native_subtests(), reason="requires the pytest 9 native subtests fixture"
+)
+
+
 def _raw_record(rc: int, steps: list[list[str]], *, problems: list[str] | None = None) -> tuple[Proc, bytes]:
     rows = {CASE_A: steps}
     return Proc(rc, ""), json.dumps([rc, problems or [], rows]).encode()
@@ -26,6 +40,7 @@ def _raw_record(rc: int, steps: list[list[str]], *, problems: list[str] | None =
 
 # --- 1. Native pytest 9 subtests: targeted observation, red-first, sibling preservation, mutant killing ---
 
+@needs_native_subtests
 def test_native_subtests_passing_counts_parents_not_subtests(tmp_path: Path):
     (tmp_path / "test_parity.py").write_text(textwrap.dedent("""\
         import pytest
@@ -52,6 +67,7 @@ def test_native_subtests_passing_counts_parents_not_subtests(tmp_path: Path):
     assert res.subtests.skipped == 0
 
 
+@needs_native_subtests
 def test_subtest_red_first_and_later_passing_sibling_preserves_assertion(make_repo, run_cli):
     base_src = "def is_even(n):\n    return n == 4\n"
     fixed_src = "def is_even(n):\n    return n % 2 == 0\n"
@@ -74,6 +90,7 @@ def test_subtest_red_first_and_later_passing_sibling_preserves_assertion(make_re
     assert "reverted outcome assertion" in report
 
 
+@needs_native_subtests
 def test_subtest_assertion_kills_mutant(make_repo, tmp_path: Path):
     base_src = "def is_even(n):\n    return n == 4\n"
     fixed_src = "def is_even(n):\n    return n % 2 == 0\n"
@@ -114,6 +131,7 @@ def test_subtest_assertion_kills_mutant(make_repo, tmp_path: Path):
     assert results[0].status == "killed", f"expected killed, got {results[0]}"
 
 
+@needs_native_subtests
 def test_explicit_raise_assertionerror_inside_subtest_still_rejected(make_repo, run_cli):
     base_src = "def is_even(n):\n    return False\n"
     fixed_src = "def is_even(n):\n    return n % 2 == 0\n"
@@ -136,6 +154,7 @@ def test_explicit_raise_assertionerror_inside_subtest_still_rejected(make_repo, 
 
 # --- 2. Full-suite gate counting: 40 parents + 65 subtests meets floor 40 and fails floor 90 ---
 
+@needs_native_subtests
 def test_gate_counts_parents_not_inflated_by_subtests(tmp_path: Path):
     # 40 passing parents total:
     # - 15 plain parents (0 subtests)
@@ -176,6 +195,7 @@ def test_gate_counts_parents_not_inflated_by_subtests(tmp_path: Path):
     assert "40 passed, below the baseline of 90" in fail.detail
 
 
+@needs_native_subtests
 def test_gate_with_skipped_tests_and_subtests_counts_only_passing_parents(tmp_path: Path):
     (tmp_path / "test_mixed.py").write_text(textwrap.dedent("""\
         import pytest
@@ -275,6 +295,7 @@ def test_ambiguous_junit_xml_fails_closed_with_counts_and_native_pytest_guidance
     assert "--runner pytest" in res.detail
 
 
+@needs_native_subtests
 def test_ambiguous_junit_xml_in_gate_and_red_first_surfaces_guidance(tmp_path: Path):
     (tmp_path / "test_sub.py").write_text(textwrap.dedent("""\
         def test_parity(subtests):
@@ -363,6 +384,7 @@ def test_junit_rejects_duplicate_parents_stale_xml_and_rc_contradictions(tmp_pat
     assert junit_observer.observe(tmp_path, "true", timeout=30, junit_dir="junit").outcome == "incomplete"
 
 
+@needs_native_subtests
 def test_red_first_ambiguous_junit_xml_surfaces_counts_and_guidance(make_repo):
     base_src = "def is_even(n):\n    return n == 4\n"
     fixed_src = "def is_even(n):\n    return n % 2 == 0\n"
