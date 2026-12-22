@@ -98,6 +98,8 @@ def test_red_first_test_body_exception_on_base_is_not_red(make_repo, run_cli, bo
 
 
 def test_mutant_causing_fixture_setup_error_is_error(make_repo, run_cli, fake_llm):
+    # The reverted fixture must complete. Only the mutant should break setup.
+    base_prod = BASE + "\n\ndef limit():\n    return 2\n"
     prod = PROD + "\n\ndef limit():\n    return 3\n"
     test = TEST + '''
 
@@ -112,12 +114,15 @@ def lim():
 def test_limit(lim):
     assert lim == 3
 '''
-    repo, base, head = shape_repo(make_repo, test=test, prod=prod)
+    repo, base, head = make_repo({"stale_mod.py": base_prod},
+                                 {"stale_mod.py": prod, "tests/test_stale.py": test})
     fake_llm.mutants = [{"path": "stale_mod.py", "old": "    return 3\n", "new": "    return 0\n"}]
     rc, _out, report = run_cli(repo, base, "--llm-url", fake_llm.url, *LLM, head=head)
     assert rc == 1, report
+    assert "reverted outcome assertion" in report
     assert "mutant m1 error" in report
     assert "no completed behavioral failure" in report
+    assert "Mutants: 0/1 killed" in report
 
 
 def test_mutant_causing_collection_import_error_is_error(make_repo, run_cli, fake_llm):
