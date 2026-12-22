@@ -309,3 +309,128 @@ def test_symlinked_repo_path_classifies_assertion_and_callfail(tmp_path):
 
     res_callfail = observe(link, "python3 -m pytest -q checks_key.py", timeout=30)
     assert res_callfail.outcome == "callfail"
+
+
+def test_unittest_assert_logs_passes_red_first(make_repo, run_cli):
+    # Base emits only DEBUG, below the assertLogs INFO threshold, so the reverted run fails assertLogs.
+    base_src = (
+        "import logging\n"
+        "log = logging.getLogger('app.audit')\n\n"
+        "def emit():\n"
+        "    log.debug('quiet')\n"
+    )
+    fixed_src = (
+        "import logging\n"
+        "log = logging.getLogger('app.audit')\n\n"
+        "def emit():\n"
+        "    log.info('ok')\n"
+    )
+    test_logs = (
+        "import unittest\n"
+        "from mod import emit\n\n\n"
+        "class TestLogs(unittest.TestCase):\n"
+        "    def test_emits_info(self):\n"
+        "        with self.assertLogs('app.audit', level='INFO'):\n"
+        "            emit()\n"
+    )
+    repo, base, head = make_repo({"mod.py": base_src}, {"mod.py": fixed_src, "tests/test_mod.py": test_logs})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_unittest_assert_no_logs_passes_red_first(make_repo, run_cli):
+    # Base emits WARNING (fails assertNoLogs on revert); head only emits INFO, below WARNING.
+    base_src = (
+        "import logging\n"
+        "log = logging.getLogger('app.audit')\n\n"
+        "def emit():\n"
+        "    log.warning('unexpected')\n"
+    )
+    fixed_src = (
+        "import logging\n"
+        "log = logging.getLogger('app.audit')\n\n"
+        "def emit():\n"
+        "    log.info('ok')\n"
+    )
+    test_no_logs = (
+        "import unittest\n"
+        "from mod import emit\n\n\n"
+        "class TestNoLogs(unittest.TestCase):\n"
+        "    def test_no_warning(self):\n"
+        "        with self.assertNoLogs('app.audit', level='WARNING'):\n"
+        "            emit()\n"
+    )
+    repo, base, head = make_repo({"mod.py": base_src}, {"mod.py": fixed_src, "tests/test_mod.py": test_no_logs})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_pytest_raises_match_mismatch_passes_red_first(make_repo, run_cli):
+    base_src = "def parse(s):\n    raise ValueError('wrong')\n"
+    fixed_src = "def parse(s):\n    raise ValueError('expected')\n"
+    test = (
+        "import pytest\n"
+        "from p import parse\n\n\n"
+        "def _check_error():\n"
+        "    with pytest.raises(ValueError, match='expected'):\n"
+        "        parse('')\n\n\n"
+        "def test_parse_match():\n"
+        "    _check_error()\n"
+    )
+    repo, base, head = make_repo({"p.py": base_src}, {"p.py": fixed_src, "tests/test_p.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_parenthesized_multiline_pytest_raises_passes_red_first(make_repo, run_cli):
+    base_src = "def parse(s):\n    return 0\n"
+    fixed_src = "def parse(s):\n    raise ValueError('empty')\n"
+    test_pytest = (
+        "import pytest\n"
+        "from p import parse\n\n\n"
+        "def test_paren_pytest_raises():\n"
+        "    with (\n"
+        "        pytest.raises(ValueError)\n"
+        "    ):\n"
+        "        parse('')\n"
+    )
+    repo, base, head = make_repo({"p.py": base_src}, {"p.py": fixed_src, "tests/test_p.py": test_pytest})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_parenthesized_multiline_unittest_assert_raises_passes_red_first(make_repo, run_cli):
+    base_src = "def parse(s):\n    return 0\n"
+    fixed_src = "def parse(s):\n    raise ValueError('empty')\n"
+    test_unittest = (
+        "import unittest\n"
+        "from p import parse\n\n\n"
+        "class TestParen(unittest.TestCase):\n"
+        "    def test_paren_unittest_raises(self):\n"
+        "        with (\n"
+        "            self.assertRaises(ValueError)\n"
+        "        ):\n"
+        "            parse('')\n"
+    )
+    repo, base, head = make_repo({"p.py": base_src}, {"p.py": fixed_src, "tests/test_p.py": test_unittest})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_same_line_assert_and_forged_raise_assertionerror_is_rejected(make_repo, run_cli):
+    test = (
+        "from calc import add\n\n\n"
+        "def test_forged_same_line():\n"
+        "    if add(2, 3) != 5:\n"
+        "        assert True; raise AssertionError('forged')\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC}, {"calc.py": FIXED_CALC, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 1, out
+    assert "lacks a verified behavioral failure" in report
+    assert "reverted outcome assertion" not in report

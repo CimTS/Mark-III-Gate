@@ -37,7 +37,8 @@ def main():
     import _pytest
 
     internals = Path(_pytest.__file__).resolve().parent
-    unittest_case = Path(unittest.__file__).resolve().parent / "case.py"
+    unittest_dir = Path(unittest.__file__).resolve().parent
+    unittest_files = frozenset({unittest_dir / "case.py", unittest_dir / "_log.py"})
 
     def test_side(path, root, item):
         if path == Path(str(item.path)).absolute():
@@ -54,9 +55,25 @@ def main():
             and expr.func.attr.startswith("assert")
         )
 
+    def with_header_at(n, at):
+        return isinstance(n, ast.With) and (
+            n.lineno <= at <= max(witem.context_expr.end_lineno for witem in n.items)
+        )
+
+    def is_pytest_raises_exit(left_via, node, at):
+        # The frame that left the test must be pytest.raises' own __exit__. A forged
+        # pytest.fail("DID NOT RAISE ...") inside some other with-block leaves through
+        # pytest.fail instead, and is not a failed raises check.
+        if left_via is None or left_via.name != "__exit__":
+            return False
+        if Path(str(left_via.path)).resolve().name != "raises.py":
+            return False
+        return any(with_header_at(n, at) for n in ast.walk(node))
+
     def assertion(item, info):
         frames = list(info.traceback)
         left_via = None
+        left_pytest = False
         left_unittest = False
         if isinstance(info.value, pytest.fail.Exception):
             # pytest.raises reports "DID NOT RAISE" from its own frames. Only pytest's
@@ -64,8 +81,12 @@ def main():
             while frames and Path(str(frames[-1].path)).resolve().is_relative_to(internals):
                 left_via = frames.pop()
         elif isinstance(info.value, AssertionError):
-            # Stdlib unittest.TestCase assertions raise AssertionError from unittest/case.py.
-            while frames and Path(str(frames[-1].path)).resolve() == unittest_case:
+            # pytest.raises(..., match=/check=) raises AssertionError from _pytest/raises.py.
+            while frames and Path(str(frames[-1].path)).resolve().is_relative_to(internals):
+                left_via = frames.pop()
+                left_pytest = True
+            # Stdlib unittest.TestCase assertions raise AssertionError from unittest/{case,_log}.py.
+            while frames and Path(str(frames[-1].path)).resolve() in unittest_files:
                 left_via = frames.pop()
                 left_unittest = True
         if not frames:
@@ -86,6 +107,8 @@ def main():
         node = ast.parse(item_path.read_bytes())
         at = frame.lineno + 1
         if isinstance(info.value, AssertionError):
+            if left_pytest:
+                return is_pytest_raises_exit(left_via, node, at)
             if left_unittest:
                 if left_via.name.startswith("assert"):
                     return any(
@@ -94,11 +117,15 @@ def main():
                     )
                 if left_via.name == "__exit__":
                     return any(
-                        isinstance(n, ast.With)
-                        and n.lineno == at
+                        with_header_at(n, at)
                         and any(is_assert_call(witem.context_expr) for witem in n.items)
                         for n in ast.walk(node)
                     )
+                return False
+            if any(
+                isinstance(n, ast.Raise) and n.lineno <= at <= n.end_lineno
+                for n in ast.walk(node)
+            ):
                 return False
             return any(
                 isinstance(n, ast.Assert) and n.lineno <= at <= n.end_lineno
@@ -107,16 +134,7 @@ def main():
         if isinstance(info.value, pytest.fail.Exception) and str(info.value).startswith(
             "DID NOT RAISE "
         ):
-            # The frame that left the test must be pytest.raises' own __exit__. A forged
-            # pytest.fail("DID NOT RAISE ...") inside some other with-block leaves through
-            # pytest.fail instead, and is not a failed raises check.
-            if left_via is None or left_via.name != "__exit__":
-                return False
-            if Path(str(left_via.path)).resolve().name != "raises.py":
-                return False
-            return any(
-                isinstance(n, ast.With) and n.lineno == at for n in ast.walk(node)
-            )
+            return is_pytest_raises_exit(left_via, node, at)
         return False
 
     class Observer:

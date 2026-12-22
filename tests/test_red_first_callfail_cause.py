@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -232,3 +233,36 @@ def test_assertion_callfail_hint_handles_paths_bounds_and_primary_errors() -> No
     assert len(bounded) <= 120
     assert "\n" not in bounded
     assert bounded.endswith("...")
+
+
+def test_red_first_generic_crash_signal_callfail_reports_fatal_signal_message(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_sigsegv"
+    base = _init_repo(
+        repo,
+        {"impl.txt": "crash\n"},
+        {
+            "impl.txt": "ok\n",
+            "tests/run.py": (
+                "import os, pathlib, signal\n"
+                "if pathlib.Path('impl.txt').read_text().strip() == 'crash':\n"
+                "    os.kill(os.getpid(), signal.SIGSEGV)\n"
+            ),
+        },
+    )
+    res = red_first.check(
+        repo,
+        base,
+        ("impl.txt", "tests/run.py"),
+        f"{sys.executable} tests/run.py",
+        runner="generic",
+        build_cmd="true",
+    )
+    assert res.applicable is True
+    assert res.red is False
+    assert res.green is True
+    assert res.reverted_outcome == "callfail"
+    assert "lacks a verified behavioral failure" in res.detail
+    assert "fatal signal" in res.detail
+    assert "SIGSEGV" in res.detail
+    assert "KeyError/AttributeError/IndexError" not in res.detail
+    assert ".get()" not in res.detail
