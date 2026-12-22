@@ -118,3 +118,117 @@ def test_red_first_incomplete_keeps_setup_import_message(tmp_path: Path) -> None
     assert "setup, import" in res.detail
     assert "non-assertion exception" not in res.detail
     assert "ImportError:" in res.detail
+
+
+def test_red_first_out_of_file_helper_assertionerror_reports_assertion_cause(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_helper_assert"
+    base = _init_repo(
+        repo,
+        {"calc.py": "def add(a, b):\n    return a - b\n"},
+        {
+            "calc.py": "def add(a, b):\n    return a + b\n",
+            "tests/helpers.py": (
+                "def assert_equal(got, want):\n"
+                "    assert got == want\n"
+            ),
+            "tests/test_calc.py": (
+                "from calc import add\n"
+                "from tests.helpers import assert_equal\n\n"
+                "def test_add():\n"
+                "    assert_equal(add(2, 3), 5)\n"
+            ),
+        },
+    )
+    res = red_first.check(
+        repo,
+        base,
+        ("calc.py", "tests/helpers.py", "tests/test_calc.py"),
+        "python3 -m pytest -q tests/test_calc.py",
+    )
+    assert res.applicable is True
+    assert res.red is False
+    assert res.green is True
+    assert res.reverted_outcome == "callfail"
+    assert "lacks a verified behavioral failure" in res.detail
+    assert "AssertionError" in res.detail
+    assert "outside the accepted test/helper assertion path" in res.detail
+    assert "tests/helpers.py:2" in res.detail
+    assert "KeyError/AttributeError/IndexError" not in res.detail
+    assert "non-assertion exception" not in res.detail
+
+
+def test_red_first_callfail_typeerror_keeps_non_assertion_message(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_typeerror"
+    base = _init_repo(
+        repo,
+        {"calc.py": "def val():\n    return None\n"},
+        {
+            "calc.py": "def val():\n    return 2\n",
+            "tests/test_calc.py": (
+                "from calc import val\n\n"
+                "def test_val():\n"
+                "    assert val() + 1 == 3\n"
+            ),
+        },
+    )
+    res = red_first.check(
+        repo,
+        base,
+        ("calc.py", "tests/test_calc.py"),
+        "python3 -m pytest -q tests/test_calc.py",
+    )
+    assert res.applicable is True
+    assert res.red is False
+    assert res.green is True
+    assert res.reverted_outcome == "callfail"
+    assert "non-assertion exception" in res.detail
+    assert "KeyError/AttributeError/IndexError" in res.detail
+    assert "TypeError:" in res.detail
+
+
+def test_assertion_callfail_hint_handles_paths_bounds_and_primary_errors() -> None:
+    hint_fn = getattr(red_first, "_assertion_callfail_hint", None)
+    assert hint_fn is not None
+
+    fake_path = "/" + "tmp" + "/secret-sandbox/tests/helpers.py"
+    out = (
+        "E       AssertionError: assert -1 == 5\n\n"
+        f"{fake_path}:12: AssertionError\n"
+        "FAILED tests/test_calc.py::test_add - AssertionError: assert -1 == 5\n"
+    )
+    hint = hint_fn(out)
+    assert "AssertionError: assert -1 == 5" in hint
+    assert "/tmp/secret-sandbox" not in hint
+    assert "<path>:12" in hint
+    assert "tests/test_calc.py::test_add" in hint
+
+    # Primary non-assertion errors must not be misclassified as assertion callfail
+    mixed = (
+        "E       KeyError: 'k'\n"
+        "E       AssertionError: bad\n"
+        "tests/helpers.py:3: AssertionError\n"
+    )
+    assert hint_fn(mixed) == ""
+
+    # Empty and plain output stay empty
+    assert hint_fn("") == ""
+    assert hint_fn("1 passed in 0.01s\n") == ""
+
+    # No-summary output still surfaces file:line
+    no_summary = "tests/helpers.py:9: AssertionError\n"
+    got = hint_fn(no_summary)
+    assert "AssertionError" in got
+    assert "tests/helpers.py:9" in got
+
+    # Summary-only output still surfaces test nodeid
+    summary_only = "FAILED tests/test_calc.py::test_add - AssertionError: mismatch\n"
+    got_summary = hint_fn(summary_only)
+    assert "AssertionError: mismatch" in got_summary
+    assert "tests/test_calc.py::test_add" in got_summary
+
+    # Bounded to limit and single-line
+    long_out = f"E       AssertionError: {'x' * 300}\ntests/helpers.py:4: AssertionError\n"
+    bounded = hint_fn(long_out, limit=120)
+    assert len(bounded) <= 120
+    assert "\n" not in bounded
+    assert bounded.endswith("...")

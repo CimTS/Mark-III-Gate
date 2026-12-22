@@ -4,10 +4,11 @@ This file is executed as source text ("python -P -c <source> <fd> <pytest args>"
 the scratch tree, so it must depend on nothing but the standard library and pytest.
 
 Each collected case reports its setup/call/teardown outcomes. A failing call counts as an
-"assertion" only when the traceback ends in the test function itself on a line inside a real
-assert statement (or a pytest.raises block that did not raise), as verified by parsing the test
-module's AST. Any other failure is attributed to the sha256 of the project file whose frame raised,
-so the parent can credit only exceptions raised from production files the patch changed.
+"assertion" only when the traceback stays within the test module from the test function
+down to a real assert statement, a stdlib unittest.TestCase assert* call/context manager,
+or a pytest.raises block that did not raise, as verified by parsing the test module's AST.
+Any other failure is attributed to the sha256 of the project file whose frame raised, so
+the parent can credit only exceptions raised from production files the patch changed.
 """
 
 import ast
@@ -15,6 +16,7 @@ import hashlib
 import json
 import os
 import sys
+import unittest
 from pathlib import Path
 
 
@@ -24,7 +26,7 @@ def main():
     report_fd = int(sys.argv[1])
     sys.argv = ["pytest", *sys.argv[2:]]
     sys.path.insert(0, os.getcwd())
-    root = Path.cwd()
+    root = Path.cwd().resolve()
     encode = json.JSONEncoder(allow_nan=False).encode
     write = os.write
     reporters = (json.dump, json.dumps, sys.exit)
@@ -35,34 +37,69 @@ def main():
     import _pytest
 
     internals = Path(_pytest.__file__).resolve().parent
+    unittest_case = Path(unittest.__file__).resolve().parent / "case.py"
 
     def test_side(path, root, item):
-        if path == Path(str(item.path)).absolute():
+        if path == Path(str(item.path)).resolve():
             return True
         parts = path.relative_to(root).parts
         name = parts[-1]
         return (any(p in ("tests", "test", "testing") for p in parts[:-1]) or name.startswith("test_")
                 or name.endswith("_test.py") or name == "conftest.py")
 
+    def is_assert_call(expr):
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr.startswith("assert")
+        )
+
     def assertion(item, info):
         frames = list(info.traceback)
         left_via = None
+        left_unittest = False
         if isinstance(info.value, pytest.fail.Exception):
             # pytest.raises reports "DID NOT RAISE" from its own frames. Only pytest's
             # internals may sit between the test body and that failure.
             while frames and Path(str(frames[-1].path)).resolve().is_relative_to(internals):
                 left_via = frames.pop()
+        elif isinstance(info.value, AssertionError):
+            # Stdlib unittest.TestCase assertions raise AssertionError from unittest/case.py.
+            while frames and Path(str(frames[-1].path)).resolve() == unittest_case:
+                left_via = frames.pop()
+                left_unittest = True
         if not frames:
             return False
-        frame = frames[-1]
-        if Path(str(frame.path)).absolute() != item.path or frame.name != getattr(
-            item, "originalname", None
-        ):
+        item_path = Path(str(item.path)).resolve()
+        originalname = getattr(item, "originalname", None)
+        entry = None
+        for idx, fr in enumerate(frames):
+            if Path(str(fr.path)).resolve() == item_path and fr.name == originalname:
+                entry = idx
+                break
+        if entry is None:
             return False
+        if any(Path(str(fr.path)).resolve() != item_path for fr in frames[entry:]):
+            return False
+        frame = frames[-1]
         # The exception itself is not evidence that an assertion ran.
-        node = ast.parse(item.path.read_bytes())
+        node = ast.parse(item_path.read_bytes())
         at = frame.lineno + 1
         if isinstance(info.value, AssertionError):
+            if left_unittest:
+                if left_via.name.startswith("assert"):
+                    return any(
+                        is_assert_call(n) and n.lineno <= at <= n.end_lineno
+                        for n in ast.walk(node)
+                    )
+                if left_via.name == "__exit__":
+                    return any(
+                        isinstance(n, ast.With)
+                        and n.lineno == at
+                        and any(is_assert_call(witem.context_expr) for witem in n.items)
+                        for n in ast.walk(node)
+                    )
+                return False
             return any(
                 isinstance(n, ast.Assert) and n.lineno <= at <= n.end_lineno
                 for n in ast.walk(node)
@@ -117,7 +154,7 @@ def main():
                         # standard-library exception reached from production.
                         origin = None
                         for frame in reversed(call.excinfo.traceback):
-                            path = Path(str(frame.path)).absolute()
+                            path = Path(str(frame.path)).resolve()
                             if path.is_relative_to(root) and path.is_file():
                                 origin = path
                                 rel = path.relative_to(root).as_posix()
