@@ -107,6 +107,12 @@ Reports go to `.mark-skeptic/` by default; do not commit them.
 | 2 | SUSPICIOUS | Stop. Revert edits outside the declared scope or explain them to the user. Do not widen the scope just to pass. |
 | 3 | ERROR | Infrastructure or usage problem (disk full, competing test run, bad base, patch does not apply). Fix the input and re-run; it says nothing about your change. |
 
+Token usage: every report has a `Token usage:` line (calls, prompt/completion/total tokens,
+elapsed ms, model, api). `--token-log <path>` or `MARK_SKEPTIC_TOKEN_LOG` appends one JSON line
+per run; `mark-skeptic stats --token-log <path> [--json] [--last N]` summarizes the ledger
+read-only. A `; cause:` suffix on a red-first finding names the exception and, when known, the
+failing test as `(at ...)`.
+
 ## Rules
 
 - Never edit tests, scope or flags only to turn a verdict green. Fix the code or the test's evidence.

@@ -50,7 +50,7 @@ def test_tap_hint_prefers_load_error_over_assertion_and_callfail():
         "  name: 'SyntaxError'\n"
         "  ...",
     )
-    assert red_first._reverted_error_hint(tap) == 'SyntaxError: "undefined" is not valid JSON'
+    assert red_first._reverted_error_hint(tap) == 'SyntaxError: "undefined" is not valid JSON (at json parse undefined)'
 
 
 def test_tap_hint_reports_callfail_when_no_load_error_present():
@@ -65,7 +65,7 @@ def test_tap_hint_reports_callfail_when_no_load_error_present():
         "  name: 'TypeError'\n"
         "  ...",
     )
-    assert red_first._reverted_error_hint(tap) == "TypeError: Cannot read properties of undefined"
+    assert red_first._reverted_error_hint(tap) == "TypeError: Cannot read properties of undefined (at type error in test)"
 
 
 def test_tap_hint_falls_back_to_line_scanner_on_file_exit_and_scrubs_paths():
@@ -123,7 +123,7 @@ def test_tap_hint_handles_name_only_error_only_and_malformed_tap():
         "  name: 'ReferenceError'\n"
         "  ..."
     )
-    assert red_first._reverted_error_hint(name_only) == "ReferenceError"
+    assert red_first._reverted_error_hint(name_only) == "ReferenceError (at bare name)"
 
     err_only = _make_tap(
         "not ok 1 - bare error\n"
@@ -131,7 +131,7 @@ def test_tap_hint_handles_name_only_error_only_and_malformed_tap():
         "  error: 'boom happened'\n"
         "  ..."
     )
-    assert red_first._reverted_error_hint(err_only) == "boom happened"
+    assert red_first._reverted_error_hint(err_only) == "boom happened (at bare error)"
 
     malformed = "TAP version 13\nnot ok 99 - broken numbering\n"
     assert red_first._reverted_error_hint(malformed) == ""

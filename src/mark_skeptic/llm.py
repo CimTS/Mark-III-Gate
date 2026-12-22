@@ -17,7 +17,7 @@ import urllib.request
 from collections.abc import Sequence
 from pathlib import PurePosixPath
 
-from mark_skeptic import scope
+from mark_skeptic import scope, token_usage
 from mark_skeptic.models import MAX_MUTANTS, MutantSpec
 
 LLM_TIMEOUT = 300
@@ -544,6 +544,8 @@ def chat(prompt: str, schema: dict, url: str, model: str, *, api: str = "auto",
     open_fn = opener or _NO_REDIRECT_OPENER.open
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(target, data=json.dumps(payload).encode(), headers=headers, method="POST")
+        started = time.monotonic()
+        frame = None
         try:
             with open_fn(req, timeout=timeout) as resp:
                 raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
@@ -566,6 +568,9 @@ def chat(prompt: str, schema: dict, url: str, model: str, *, api: str = "auto",
             raise LlmError(f"LLM transport failed ({detail})", "llm_transport", detail=detail) from exc
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError) as exc:
             raise LlmError("invalid LLM response", "llm_invalid") from exc
+        finally:
+            # Exactly one telemetry entry per HTTP attempt, whether it succeeded or failed.
+            token_usage.record_call(frame, kind, (time.monotonic() - started) * 1000)
     raise LlmError("LLM transport failed", "llm_transport")
 
 

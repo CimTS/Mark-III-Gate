@@ -9,7 +9,7 @@ import hashlib
 import tempfile
 from pathlib import Path
 
-from mark_skeptic import DISPLAY_NAME, __version__
+from mark_skeptic import DISPLAY_NAME, __version__, token_usage
 from mark_skeptic.models import Report
 from mark_skeptic.verdict import diff_snip, one_line
 
@@ -58,6 +58,7 @@ def render(report: Report) -> str:
         err = f"{llm.error}: {one_line(llm.detail)}" if (llm.error and llm.detail) else llm.error
         lines.append(f"LLM: {llm.api or 'auto'} model {one_line(llm.model)}"
                      + (f" ({err})" if err else ""))
+    lines.append(one_line(token_usage.summary_line(ev.usage)))
     if ev.mutants:
         counts = {s: sum(1 for m in ev.mutants if m.status == s)
                   for s in ("killed", "survived", "error", "invalid", "trivial")}

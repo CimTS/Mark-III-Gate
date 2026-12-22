@@ -74,12 +74,101 @@ def _tap_error_hint(clean: str) -> str:
     return fallback
 
 
+_PYTEST_FAILED_RE = re.compile(r"^FAILED\s+(\S+::\S+?)(?:\s+-\s+(.*))?$")
+_PYTEST_LOC_RE = re.compile(r"^(\S+\.py):(\d+):\s+(?!AssertionError\b)[A-Za-z_]\w*(?:Error|Exception)\b")
+_FILE_LINE_RE = re.compile(r"(?<![\w/])((?:<path>|/)?[\w.\-/]*\w\.[A-Za-z]\w{0,9}):(\d+)\b")
+_TAP_NOT_OK_RE = re.compile(r"^\s*not ok\s+\d+\s*(?:-\s*)?(.*?)(?:\s+#\s*(?:SKIP|TODO)\b.*)?$")
+_TAP_LOCATION_RE = re.compile(r"^\s*location:\s*'([^']+)'")
+
+
+def _tap_failed_name(clean: str, cause: str) -> str:
+    """Name of the failing Node TAP leaf that produced the TAP cause, or ''."""
+    from mark_skeptic import node_observer
+    parsed = node_observer.parse_tap(clean)
+    if parsed is None:
+        return ""
+    points, _summary = parsed
+    fallback = ""
+    for p in node_observer._leaves(points):
+        if p.ok or p.directive in ("SKIP", "TODO"):
+            continue
+        name = p.fields.get("name", "").strip()
+        code = p.fields.get("code", "").strip()
+        if name == "AssertionError" or code == "ERR_ASSERTION":
+            continue
+        err = _first_error_line(p.fields.get("error", ""))
+        if err == "test failed":
+            err = ""
+        if name and err:
+            leaf_cause = f"{name}: {err}"
+        else:
+            leaf_cause = name or err
+        if not leaf_cause:
+            continue
+        desc = " ".join(p.desc.split())
+        if leaf_cause == cause:
+            return desc
+        if not fallback:
+            fallback = desc
+    return fallback
+
+
+def _failure_location(clean: str, cause: str, from_tap: bool) -> str:
+    """Failing test node or file:line from reverted output, or '' if none is recognizable."""
+    lines = clean.splitlines()
+    if from_tap:
+        name = _tap_failed_name(clean, cause)
+        if name:
+            return name
+    for raw in lines:
+        m = _PYTEST_FAILED_RE.match(raw.strip())
+        if m:
+            return m.group(1)
+    for raw in lines:
+        m = _PYTEST_LOC_RE.match(raw.strip())
+        if m:
+            return f"{m.group(1)}:{m.group(2)}"
+    for raw in lines:
+        m = _TAP_LOCATION_RE.match(raw)
+        if m:
+            return m.group(1)
+    for raw in lines:
+        line = raw.strip()
+        if not line or _NOISE_RE.search(line):
+            continue
+        m = _TAP_NOT_OK_RE.match(raw)
+        if m and m.group(1).strip():
+            return " ".join(m.group(1).split())
+    for raw in lines:
+        line = raw.strip()
+        if not line or _NOISE_RE.search(line) or line.startswith(("FAILED", "E ")):
+            continue
+        m = _FILE_LINE_RE.search(line)
+        if m:
+            return f"{m.group(1)}:{m.group(2)}"
+    return ""
+
+
+def _failed_summary_detail(clean: str) -> str:
+    """Text after ' - ' on the first pytest 'FAILED <nodeid> - <detail>' summary line, or ''."""
+    for raw in clean.splitlines():
+        m = _PYTEST_FAILED_RE.match(raw.strip())
+        if m and m.group(2) and m.group(2).strip():
+            return " ".join(raw.strip().split())
+    return ""
+
+
 def _reverted_error_hint(out: str, limit: int = 180) -> str:
-    """Extract a sanitized 1-line error cause from reverted test output, or '' if none."""
+    """Extract a sanitized 1-line error cause from reverted test output, or '' if none.
+
+    The cause keeps the exception line it always reported and adds the failing test node or
+    file:line when the output names one, so a callfail finding says which test threw.
+    """
     if not out:
         return ""
-    clean = _ANSI_RE.sub("", out)
-    chosen = _tap_error_hint(clean)
+    clean = _HOST_PATH_RE.sub("<path>", _ANSI_RE.sub("", out))
+    tap_chosen = _tap_error_hint(clean)
+    chosen = tap_chosen
     if not chosen:
         fallback = ""
         for raw in clean.splitlines():
@@ -93,6 +182,13 @@ def _reverted_error_hint(out: str, limit: int = 180) -> str:
                 fallback = line
         else:
             chosen = fallback
+    if not chosen:
+        chosen = _failed_summary_detail(clean)
+    # Only enrich a cause that already exists: an empty hint stays empty, so assertion-only
+    # failures and plain output keep reporting no cause.
+    location = _failure_location(clean, chosen, bool(tap_chosen)) if chosen else ""
+    if location and location not in chosen:
+        chosen = f"{chosen} (at {location})" if chosen else f"at {location}"
     if not chosen:
         return ""
     chosen = _HOST_PATH_RE.sub("<path>", chosen)

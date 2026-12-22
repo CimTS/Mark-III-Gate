@@ -5,6 +5,8 @@ Exit codes: 0 REAL, 1 WEAK, 2 SUSPICIOUS, 3 preflight / infrastructure / usage e
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
 import os
 import shlex
 import shutil
@@ -24,6 +26,7 @@ from mark_skeptic import (
     sandbox,
     scope,
     source_hygiene,
+    token_usage,
 )
 from mark_skeptic.evidence import DEFAULT_PYTHON
 from mark_skeptic.models import EXIT_CODES, Evidence, GateResult, IdentityResult, LlmStatus, RedFirstResult, Report
@@ -156,6 +159,9 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("--no-competing-check", action="store_true",
                    help="do not look for competing pytest/tox/nox processes")
     o.add_argument("--keep-scratch", action="store_true", help="keep the scratch clone for debugging")
+    o.add_argument("--token-log", metavar="PATH", default=None,
+                   help="append one JSON line of token-usage and latency totals for this run to PATH "
+                        "(default: MARK_SKEPTIC_TOKEN_LOG)")
     return p
 
 
@@ -559,7 +565,91 @@ def pipeline(args, root: Path) -> Evidence:
     return Evidence(ident, sc, gate_res, red, found, llm_status, allow, hygiene=hygiene)
 
 
+def _positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or greater")
+    return n
+
+
+def build_stats_parser() -> argparse.ArgumentParser:
+    p = _Parser(prog="mark-skeptic stats",
+                description="Summarize the token-usage ledger written by --token-log. Read only.")
+    p.add_argument("--token-log", metavar="PATH", default=None,
+                   help="ledger to read (default: MARK_SKEPTIC_TOKEN_LOG)")
+    p.add_argument("--json", action="store_true", help="print the summary as JSON")
+    p.add_argument("--last", type=_positive_int, metavar="N", default=None,
+                   help="only consider the last N ledger lines")
+    return p
+
+
+def stats_main(argv) -> int:
+    try:
+        args = build_stats_parser().parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 3
+    path = token_usage.resolve_log_path(args.token_log)
+    if not path:
+        print("mark-skeptic stats: no token log given (--token-log or MARK_SKEPTIC_TOKEN_LOG)", file=sys.stderr)
+        return 3
+    try:
+        records, malformed = token_usage.read_records(Path(path).expanduser(), args.last)
+    except token_usage.TokenLogError as exc:
+        print(f"mark-skeptic stats: cannot read token log: {exc}", file=sys.stderr)
+        return 3
+    groups = token_usage.summarize(records)
+    if args.json:
+        print(json.dumps({"records": len(records), "malformed_lines": malformed, "groups": groups}, indent=2))
+    else:
+        sys.stdout.write(token_usage.render_stats(groups, malformed, len(records)))
+    return 0
+
+
+def _usage_api(args) -> str:
+    if not args.llm_url or args.no_llm:
+        return ""
+    try:
+        return llm.detect_api(args.llm_url, args.llm_api or "auto")
+    except llm.LlmError:
+        return args.llm_api or ""
+
+
+def _write_token_log(args, ev: Evidence, label: str) -> None:
+    path = token_usage.resolve_log_path(getattr(args, "token_log", None))
+    if not path:
+        return
+    usage = ev.usage or token_usage.RunUsage()
+    record = {
+        "ts_utc": token_usage.utc_now(),
+        "repo": str(getattr(args, "repo", ".")),
+        "head_sha": ev.identity.head,
+        "base_ref": str(getattr(args, "base", "")),
+        "model": usage.model,
+        "api": usage.api,
+        "verdict": label,
+        "mutants_proposed": len(ev.mutants),
+        "mutants_killed": sum(1 for m in ev.mutants if m.status == "killed"),
+        "calls": usage.calls,
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+        "elapsed_ms": usage.elapsed_ms,
+    }
+    try:
+        token_usage.append_record(str(Path(path).expanduser()), record)
+    except token_usage.TokenLogError as exc:
+        print(f"mark-skeptic: token log not written: {exc}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"mark-skeptic: token log not written: {type(exc).__name__}", file=sys.stderr)
+
+
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["stats"]:
+        return stats_main(argv[1:])
     args = build_parser().parse_args(argv)
     if args.llm_url and not args.no_llm and not args.llm_model:
         print("mark-skeptic: --llm-model is required with --llm-url", file=sys.stderr)
@@ -568,6 +658,7 @@ def main(argv=None) -> int:
     probe_path = tmp_root or os.environ.get("TMPDIR") or "/tmp"
     if tmp_root:
         Path(tmp_root).mkdir(parents=True, exist_ok=True)
+    calls: list = []
     blocked = preflight.check(None, () if args.no_competing_check else None, path=probe_path,
                               max_used=args.max_tmp_used, wait_s=args.preflight_wait,
                               poll_s=args.preflight_poll)
@@ -582,7 +673,8 @@ def main(argv=None) -> int:
                 raise SystemExit(128 + signal.SIGTERM)
             prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
         try:
-            ev = pipeline(args, root)
+            with token_usage.capture() as calls:
+                ev = pipeline(args, root)
         except (OSError, ValueError, RuntimeError) as exc:
             ev = Evidence(IdentityResult(False, infra=True), error=f"infrastructure: {type(exc).__name__}")
         finally:
@@ -592,6 +684,8 @@ def main(argv=None) -> int:
                 print(f"scratch kept: {root}", file=sys.stderr)
             else:
                 sandbox.remove_root(root)
+    usage = token_usage.aggregate(calls, api=_usage_api(args), model=args.llm_model or "")
+    ev = dataclasses.replace(ev, usage=usage)
     label, reasons, notes = decide(ev)
     report = Report(label, reasons, ev, notes)
     out = Path(args.out) if args.out else Path(args.out_dir) / report_name(report)
@@ -601,6 +695,7 @@ def main(argv=None) -> int:
         receipt = None
         print(f"mark-skeptic: could not write report: {type(exc).__name__}", file=sys.stderr)
         label = "ERROR" if label == "REAL" else label
+    _write_token_log(args, ev, label)
     print(f"{DISPLAY_NAME} VERDICT: {label}")
     if receipt is not None:
         path, digest = receipt

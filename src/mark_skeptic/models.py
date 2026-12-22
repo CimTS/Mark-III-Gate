@@ -75,6 +75,18 @@ class LlmStatus:
 
 
 @dataclass(frozen=True)
+class RunUsage:
+    """Per-run LLM token and latency totals; None means the provider did not report the count."""
+    calls: int = 0
+    prompt_tokens: int | None = 0
+    completion_tokens: int | None = 0
+    total_tokens: int | None = 0
+    elapsed_ms: int | None = 0
+    api: str = ""
+    model: str = ""
+
+
+@dataclass(frozen=True)
 class Evidence:
     identity: IdentityResult
     scope: ScopeResult = ScopeResult(False)
@@ -85,6 +97,7 @@ class Evidence:
     allow_deterministic_only: bool = False
     error: str = ""  # preflight / infrastructure failure
     hygiene: tuple[str, ...] = ()
+    usage: RunUsage | None = None
 
 
 @dataclass(frozen=True)
