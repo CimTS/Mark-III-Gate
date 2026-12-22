@@ -347,20 +347,27 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
                               "targeted tests still pass with the fix reverted (tautological)", got, n)
     if got not in ("assertion", "production"):
         if got == "callfail":
-            assertion_hint = _assertion_callfail_hint(reverted.out)
-            if assertion_hint:
+            if runner == "generic":
                 base_msg = (
                     "reverted run lacks a verified behavioral failure "
-                    "(AssertionError was raised outside the accepted test/helper assertion path; "
-                    "use an assert statement or unittest self.assert* in the test file instead of "
-                    "raise AssertionError or an external helper module)"
+                    "(test binary crashed with a fatal signal such as SIGSEGV/SIGILL/SIGBUS/SIGFPE "
+                    "instead of failing an assertion)"
                 )
-                return RedFirstResult(True, False, restored.ok, f"{base_msg}; cause: {assertion_hint}", got, n)
-            base_msg = (
-                "reverted run lacks a verified behavioral failure "
-                "(test raised a non-assertion exception; use assert with .get() or None checks "
-                "instead of uncaught KeyError/AttributeError/IndexError)"
-            )
+            else:
+                assertion_hint = _assertion_callfail_hint(reverted.out)
+                if assertion_hint:
+                    base_msg = (
+                        "reverted run lacks a verified behavioral failure "
+                        "(AssertionError was raised outside the accepted test/helper assertion path; "
+                        "use an assert statement or unittest self.assert* in the test file instead of "
+                        "raise AssertionError or an external helper module)"
+                    )
+                    return RedFirstResult(True, False, restored.ok, f"{base_msg}; cause: {assertion_hint}", got, n)
+                base_msg = (
+                    "reverted run lacks a verified behavioral failure "
+                    "(test raised a non-assertion exception; use assert with .get() or None checks "
+                    "instead of uncaught KeyError/AttributeError/IndexError)"
+                )
         else:
             base_msg = (
                 "reverted run lacks a verified behavioral failure (setup, import, "
