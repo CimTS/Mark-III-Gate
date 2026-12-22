@@ -40,7 +40,7 @@ def main():
     unittest_case = Path(unittest.__file__).resolve().parent / "case.py"
 
     def test_side(path, root, item):
-        if path == Path(str(item.path)).resolve():
+        if path == Path(str(item.path)).absolute():
             return True
         parts = path.relative_to(root).parts
         name = parts[-1]
