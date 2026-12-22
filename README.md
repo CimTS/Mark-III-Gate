@@ -477,6 +477,57 @@ response bodies and credentials are never included.
 Without an LLM, a run is `SUSPICIOUS` unless you opt in to deterministic-only review with
 `--no-llm --allow-deterministic-only`. An unreachable LLM is treated the same way.
 
+## Token usage and latency history
+
+Every verdict report includes a compact `Token usage:` line in the evidence section, for
+example:
+
+```
+Token usage: calls=1 prompt_tokens=1842 completion_tokens=96 total_tokens=1938 elapsed_ms=5210 model=qwen2.5-coder:14b api=ollama
+```
+
+`calls` counts every LLM HTTP attempt, including retries and failed attempts. Token counts come
+from Ollama `prompt_eval_count` / `eval_count` and from the OpenAI-compatible `usage` object
+(`prompt_tokens`, `completion_tokens`, `total_tokens`). When a provider reports both parts but no
+total, the total is their sum. When a provider omits a count, or any call in the run lacks it,
+that total is `unavailable` rather than guessed. `elapsed_ms` is the summed wall-clock time of
+the LLM attempts.
+
+To keep a durable history, pass `--token-log <path>` or set `MARK_SKEPTIC_TOKEN_LOG` (the flag
+wins). Each run then appends one JSON line, including runs that end in WEAK, SUSPICIOUS or ERROR:
+
+```bash
+mark-skeptic --base main --head HEAD --llm-url http://localhost:11434 --llm-model qwen2.5-coder:14b     --token-log ~/.local/state/mark-skeptic/tokens.jsonl
+```
+
+Each record has `ts_utc`, `repo`, `head_sha`, `base_ref`, `model`, `api`, `verdict`,
+`mutants_proposed`, `mutants_killed`, `calls`, `prompt_tokens`, `completion_tokens`,
+`total_tokens` and `elapsed_ms`. Unreported counts are `null`. The ledger never stores prompts,
+replies, API keys or endpoint URLs. The file is created if missing and appended under a lock.
+Symlinks, directories, FIFOs and unwritable targets are refused with a stderr note; the verdict
+and exit code are unchanged.
+
+Summarize a ledger without modifying it:
+
+```bash
+mark-skeptic stats --token-log ~/.local/state/mark-skeptic/tokens.jsonl
+mark-skeptic stats --json --last 20      # ledger from MARK_SKEPTIC_TOKEN_LOG
+```
+
+`stats` groups runs by model and API and reports run, pass (REAL) and fail counts, plus total,
+average and median prompt, completion and total tokens and elapsed ms. Runs whose provider did
+not report a count are left out of that count's statistics (`known` shows how many runs were
+counted). Malformed lines are skipped and counted. `stats` exits 0 on success and 3 when the
+ledger is missing, unreadable, a symlink or not a regular file, or no ledger is given.
+
+## Red-first failure causes
+
+When the reverted run does not establish red, the finding ends with `; cause: ...`. The cause
+keeps the exception line and, when the output names the failing test, adds it as `(at ...)`:
+a pytest node id from `FAILED tests/test_foo.py::test_bar - KeyError: ...`, a pytest
+`file.py:line: Error` location, the failing Node TAP test name, or a `file:line` location from
+other runners. Host paths are replaced with `<path>`.
+
 ## Limitations
 
 - **Generic red-first relies on the exit status only.** It cannot tell an assertion failure
