@@ -98,3 +98,214 @@ def test_bare_pytest_fail_did_not_raise_is_rejected(make_repo, run_cli):
     rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
     assert rc == 1, out
     assert "lacks a verified behavioral failure" in report
+
+
+def test_same_file_helper_with_real_assert_passes_red_first(make_repo, run_cli):
+    test = (
+        "from calc import add\n\n\n"
+        "def _assert_sum(got, want):\n"
+        "    assert got == want, f'expected {want}, got {got}'\n\n\n"
+        "def test_add():\n"
+        "    _assert_sum(add(2, 3), 5)\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC}, {"calc.py": FIXED_CALC, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_same_file_helper_with_explicit_raise_assertionerror_is_rejected(make_repo, run_cli):
+    test = (
+        "from calc import add\n\n\n"
+        "def _assert_sum(got, want):\n"
+        "    if got != want:\n"
+        "        raise AssertionError('wrong')\n\n\n"
+        "def test_add():\n"
+        "    _assert_sum(add(2, 3), 5)\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC}, {"calc.py": FIXED_CALC, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 1, out
+    assert "lacks a verified behavioral failure" in report
+    assert "reverted outcome assertion" not in report
+
+
+def test_same_file_helper_called_through_production_is_not_credited_as_assertion(make_repo, run_cli):
+    base_src = "def run_check(cb):\n    return cb(-1)\n"
+    fixed_src = "def run_check(cb):\n    return cb(5)\n"
+    test = (
+        "from calc import run_check\n\n\n"
+        "def _check(val):\n"
+        "    assert val == 5\n\n\n"
+        "def test_callback():\n"
+        "    run_check(_check)\n"
+    )
+    repo, base, head = make_repo({"calc.py": base_src}, {"calc.py": fixed_src, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 1, out
+    assert "lacks a verified behavioral failure" in report
+    assert "reverted outcome assertion" not in report
+
+
+def test_unittest_assert_equal_passes_red_first(make_repo, run_cli):
+    test = (
+        "import unittest\n"
+        "from calc import add\n\n\n"
+        "class TestCalc(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(2, 3), 5)\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC}, {"calc.py": FIXED_CALC, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+@pytest.mark.parametrize("check_line", [
+    "self.assertIn(5, [add(2, 3)])",
+    "self.assertTrue(add(2, 3) == 5)",
+    "self.assertFalse(add(2, 3) != 5)",
+])
+def test_unittest_assert_in_and_true_pass_red_first(make_repo, run_cli, check_line):
+    test = (
+        "import unittest\n"
+        "from calc import add\n\n\n"
+        "class TestCalc(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        f"        {check_line}\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC}, {"calc.py": FIXED_CALC, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_unittest_assert_raises_context_manager_passes_red_first(make_repo, run_cli):
+    base_src = "def parse(s):\n    return int(s or 0)\n"
+    fixed_src = "def parse(s):\n    if not s:\n        raise ValueError('empty')\n    return int(s)\n"
+    test = (
+        "import unittest\n"
+        "from p import parse\n\n\n"
+        "class TestParse(unittest.TestCase):\n"
+        "    def test_empty(self):\n"
+        "        with self.assertRaises(ValueError):\n"
+        "            parse('')\n"
+    )
+    repo, base, head = make_repo({"p.py": base_src}, {"p.py": fixed_src, "tests/test_p.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_unittest_same_file_helper_calling_assert_equal_passes_red_first(make_repo, run_cli):
+    test = (
+        "import unittest\n"
+        "from calc import add\n\n\n"
+        "class TestCalc(unittest.TestCase):\n"
+        "    def _check_sum(self, got, want):\n"
+        "        self.assertEqual(got, want)\n\n"
+        "    def test_add(self):\n"
+        "        self._check_sum(add(2, 3), 5)\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC}, {"calc.py": FIXED_CALC, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+@pytest.mark.parametrize("fail_stmt", [
+    "raise AssertionError('wrong')",
+    "self.fail('wrong')",
+    "self.assertTrue(True); self.fail('wrong')",
+])
+def test_unittest_explicit_raise_assertionerror_and_fail_are_rejected(make_repo, run_cli, fail_stmt):
+    test = (
+        "import unittest\n"
+        "from calc import add\n\n\n"
+        "class TestCalc(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        if add(2, 3) != 5:\n"
+        f"            {fail_stmt}\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC}, {"calc.py": FIXED_CALC, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 1, out
+    assert "lacks a verified behavioral failure" in report
+    assert "reverted outcome assertion" not in report
+
+
+def test_multiline_pytest_raises_passes_red_first(make_repo, run_cli):
+    base_src = "def parse(s):\n    return int(s or 0)\n"
+    fixed_src = "def parse(s):\n    if not s:\n        raise ValueError('empty')\n    return int(s)\n"
+    test = (
+        "import pytest\n"
+        "from p import parse\n\n\n"
+        "def test_empty():\n"
+        "    with pytest.raises(\n"
+        "        ValueError,\n"
+        "        match='empty',\n"
+        "    ):\n"
+        "        parse('')\n"
+    )
+    repo, base, head = make_repo({"p.py": base_src}, {"p.py": fixed_src, "tests/test_p.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_decorated_test_with_real_assert_passes_red_first(make_repo, run_cli):
+    test = (
+        "from unittest import mock\n"
+        "import calc\n\n\n"
+        "@mock.patch('calc.add', wraps=calc.add)\n"
+        "def test_add(spy):\n"
+        "    assert calc.add(2, 3) == 5\n"
+        "    assert spy.called\n"
+    )
+    repo, base, head = make_repo({"calc.py": BASE_CALC}, {"calc.py": FIXED_CALC, "tests/test_calc.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 0, out
+    assert "reverted outcome assertion" in report
+
+
+def test_unittest_assert_raises_with_forged_raise_assertionerror_is_rejected(make_repo, run_cli):
+    base_src = "def parse(s):\n    return int(s or 0)\n"
+    fixed_src = "def parse(s):\n    if not s:\n        raise ValueError('empty')\n    return int(s)\n"
+    test = (
+        "import unittest\n"
+        "from p import parse\n\n\n"
+        "class TestParse(unittest.TestCase):\n"
+        "    def test_empty(self):\n"
+        "        with self.assertRaises(ValueError):\n"
+        "            parse('')\n"
+        "            raise AssertionError('forged')\n"
+    )
+    repo, base, head = make_repo({"p.py": base_src}, {"p.py": fixed_src, "tests/test_p.py": test})
+    rc, out, report = run_cli(repo, base, "--no-llm", "--allow-deterministic-only", head=head)
+    assert rc == 1, out
+    assert "lacks a verified behavioral failure" in report
+    assert "reverted outcome assertion" not in report
+
+
+def test_symlinked_repo_path_classifies_assertion_and_callfail(tmp_path):
+    from mark_skeptic.evidence import observe
+
+    real = tmp_path / "real_repo"
+    real.mkdir()
+    (real / "checks_assert.py").write_text(
+        "def test_assert_fail():\n"
+        "    assert 1 == 2\n"
+    )
+    (real / "checks_key.py").write_text(
+        "def test_key_error():\n"
+        "    d = {}\n"
+        "    assert d['missing'] == 1\n"
+    )
+    link = tmp_path / "linked_repo"
+    link.symlink_to(real, target_is_directory=True)
+
+    res_assert = observe(link, "python3 -m pytest -q checks_assert.py", timeout=30)
+    assert res_assert.outcome == "assertion"
+
+    res_callfail = observe(link, "python3 -m pytest -q checks_key.py", timeout=30)
+    assert res_callfail.outcome == "callfail"

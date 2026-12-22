@@ -197,6 +197,53 @@ def _reverted_error_hint(out: str, limit: int = 180) -> str:
     return chosen
 
 
+_PYTEST_ASSERT_LOC_RE = re.compile(r"^((?:<path>|\S+\.py)):(\d+):\s+AssertionError\b")
+_PYTEST_ASSERT_EXC_RE = re.compile(r"^E\s+(AssertionError(?::.*)?)$")
+
+
+def _assertion_callfail_hint(out: str, limit: int = 180) -> str:
+    """Extract a sanitized 1-line AssertionError cause from reverted pytest output, or ''."""
+    if not out:
+        return ""
+    clean = _HOST_PATH_RE.sub("<path>", _ANSI_RE.sub("", out))
+    exc = ""
+    loc = ""
+    node = ""
+    for raw in clean.splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        if _PRIMARY_ERR_RE.search(line):
+            return ""
+        if not exc:
+            m = _PYTEST_ASSERT_EXC_RE.match(line)
+            if m:
+                exc = m.group(1)
+        if not loc:
+            m = _PYTEST_ASSERT_LOC_RE.match(line)
+            if m:
+                loc = f"{m.group(1)}:{m.group(2)}"
+        if not node:
+            m = _PYTEST_FAILED_RE.match(line)
+            if m:
+                node = m.group(1)
+                detail = (m.group(2) or "").strip()
+                if not exc and detail.startswith("AssertionError"):
+                    exc = detail
+    if not exc and not loc:
+        return ""
+    cause = exc or "AssertionError"
+    if loc and node:
+        cause = f"{cause} (at {loc} in {node})"
+    elif loc:
+        cause = f"{cause} (at {loc})"
+    elif node:
+        cause = f"{cause} (at {node})"
+    if len(cause) > limit:
+        return cause[: limit - 3] + "..."
+    return cause
+
+
 def _checked_git(work: Path, command: str, *args: str) -> None:
     if not git(work, command, *args).ok:
         raise RuntimeError(f"scratch git {command} failed")
@@ -300,6 +347,15 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
                               "targeted tests still pass with the fix reverted (tautological)", got, n)
     if got not in ("assertion", "production"):
         if got == "callfail":
+            assertion_hint = _assertion_callfail_hint(reverted.out)
+            if assertion_hint:
+                base_msg = (
+                    "reverted run lacks a verified behavioral failure "
+                    "(AssertionError was raised outside the accepted test/helper assertion path; "
+                    "use an assert statement or unittest self.assert* in the test file instead of "
+                    "raise AssertionError or an external helper module)"
+                )
+                return RedFirstResult(True, False, restored.ok, f"{base_msg}; cause: {assertion_hint}", got, n)
             base_msg = (
                 "reverted run lacks a verified behavioral failure "
                 "(test raised a non-assertion exception; use assert with .get() or None checks "
