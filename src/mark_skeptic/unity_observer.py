@@ -2,7 +2,8 @@
 
 Discovers the NUnit3 XML result file via:
   1. Explicit nunit_xml (--nunit-xml) or MARK_SKEPTIC_NUNIT_XML env fallback.
-  2. -testResults / --test-results flag parsed from test_cmd (with shell env expansion).
+  2. -testResults / --test-results flag parsed from test_cmd (with shell env expansion),
+     or -o / --output when test_cmd invokes the Unity CLI `unity test` command.
   3. Fresh NUnit3 <test-run> XML produced during the run in junit_dir or work.
 
 C# compiler errors (error CS####), timeouts, missing/stale/malformed XML, XXE/DTD
@@ -73,8 +74,76 @@ def _expand_shell_vars(raw: str, env: Mapping[str, str]) -> str:
     return _SHELL_VAR_RE.sub(repl, raw)
 
 
+_LEGACY_RESULT_FLAGS = ("-testresults", "--test-results")
+_CLI_OUTPUT_FLAGS = ("-o", "--output")
+_UNITY_CLI_NAMES = frozenset({"unity", "unity.exe"})
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _flag_value(args: list[str], i: int, flags: tuple[str, ...], *, reject_option_value: bool) -> tuple[bool, str | None, int]:
+    """Match args[i] against flags; return (matched, value or None, next index)."""
+    tok = args[i]
+    low = tok.lower()
+    if low in flags:
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if reject_option_value and nxt is not None and nxt.startswith("-") and nxt != "-":
+            return True, None, i + 1
+        return True, nxt, i + 2
+    for flag in flags:
+        if low.startswith(flag + "="):
+            return True, tok.split("=", 1)[1], i + 1
+    return False, None, i + 1
+
+
+_SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&"})
+_UNITY_GLOBAL_VALUE_OPTS = frozenset({"--format", "--color", "--proxy"})
+
+
+def _segment_is_unity_cli_test(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args) and _ASSIGNMENT_RE.match(args[i]):
+        i += 1
+    if i < len(args) and Path(args[i]).name == "env":
+        i += 1
+        while i < len(args) and (_ASSIGNMENT_RE.match(args[i]) or args[i].startswith("-")):
+            i += 1
+    if i >= len(args) or Path(args[i]).name.lower() not in _UNITY_CLI_NAMES:
+        return False
+    j = i + 1
+    while j < len(args):
+        tok = args[j]
+        low = tok.lower()
+        if low in _UNITY_GLOBAL_VALUE_OPTS:
+            j += 2
+            continue
+        if tok.startswith("-"):
+            j += 1
+            continue
+        return low == "test"
+    return False
+
+
+def _is_unity_cli_test(args: Sequence[str]) -> bool:
+    """True when any simple command in the shell line invokes the Unity CLI `unity test`."""
+    segment: list[str] = []
+    for tok in [*args, ";"]:
+        if tok in _SHELL_SEPARATORS:
+            if _segment_is_unity_cli_test(segment):
+                return True
+            segment = []
+        else:
+            segment.append(tok)
+    return False
+
+
 def extract_test_results_path(test_cmd: str, work: Path, env: Mapping[str, str] | None = None) -> Path | None:
-    """Parse -testResults <path> or --test-results <path> from test_cmd with env expansion."""
+    """Parse the NUnit XML result path from test_cmd with env expansion.
+
+    Recognises -testResults / --test-results (Editor style, also with ``=``), and, only for
+    Unity CLI `unity test` invocations, -o / --output (also with ``=``). A -o/--output flag
+    without a value, or followed by another option, is ignored. An explicit
+    -testResults/--test-results path wins over -o/--output.
+    """
     if not test_cmd or not test_cmd.strip():
         return None
     try:
@@ -82,21 +151,26 @@ def extract_test_results_path(test_cmd: str, work: Path, env: Mapping[str, str] 
     except ValueError:
         return None
     lookup = os.environ if env is None else env
-    raw_path: str | None = None
+    cli_flags = _CLI_OUTPUT_FLAGS if _is_unity_cli_test(args) else ()
+    legacy_path: str | None = None
+    cli_path: str | None = None
     i = 0
     while i < len(args):
-        tok = args[i]
-        low = tok.lower()
-        if low in ("-testresults", "--test-results"):
-            if i + 1 < len(args):
-                raw_path = args[i + 1]
-            i += 2
+        matched, value, nxt = _flag_value(args, i, _LEGACY_RESULT_FLAGS, reject_option_value=False)
+        if matched:
+            if value is not None:
+                legacy_path = value
+            i = nxt
             continue
-        if low.startswith(("-testresults=", "--test-results=")):
-            raw_path = tok.split("=", 1)[1]
-            i += 1
-            continue
+        if cli_flags:
+            matched, value, nxt = _flag_value(args, i, cli_flags, reject_option_value=True)
+            if matched:
+                if value is not None:
+                    cli_path = value
+                i = nxt
+                continue
         i += 1
+    raw_path = legacy_path if legacy_path else cli_path
     if not raw_path:
         return None
     expanded = _expand_shell_vars(raw_path.strip(), lookup).strip()
