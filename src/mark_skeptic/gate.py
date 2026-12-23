@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 
 from mark_skeptic.evidence import CaseRun
@@ -64,6 +66,78 @@ def _gate_failure_summary(out: str, limit: int = 180) -> str:
     if len(summary) > limit:
         return summary[: limit - 3] + "..."
     return summary
+
+
+# pytest options that take a separate value, so the next argument is that value and
+# never an option of its own (e.g. "-k -n" selects tests whose name matches "-n").
+_PYTEST_VALUE_OPTS = frozenset({
+    "-k", "-m", "-p", "-c", "-o", "-W", "-r",
+    "--override-ini", "--pythonwarnings", "--config-file",
+    "--tb", "--capture", "--maxfail", "--durations", "--durations-min", "--verbosity",
+    "--color", "--junitxml", "--junit-xml", "--junit-prefix", "--junitprefix",
+    "--ignore", "--ignore-glob", "--deselect", "--basetemp", "--rootdir", "--confcutdir",
+    "--import-mode", "--doctest-glob", "--show-capture",
+    "--log-level", "--log-format", "--log-date-format", "--log-cli-level",
+    "--log-cli-format", "--log-cli-date-format", "--log-file", "--log-file-level",
+    "--log-file-format", "--log-file-date-format", "--log-file-mode", "--log-disable",
+})
+_SHORT_VALUE_OPTS = ("-k", "-m", "-p", "-c", "-o", "-W", "-r")
+# -n, -n2, -n=2, -nauto, -nlogical, -n=logical; never --noconftest or --no-header.
+_XDIST_N_RE = re.compile(r"-n(?:=?(?:[0-9]+|auto|logical))?")
+
+
+def _xdist_flag(arg: str) -> bool:
+    if _XDIST_N_RE.fullmatch(arg):
+        return True
+    return arg in ("--numprocesses", "--dist") or arg.startswith(("--numprocesses=", "--dist="))
+
+
+def _addopts_have_xdist(value: str) -> bool:
+    try:
+        extra = shlex.split(value)
+    except ValueError:
+        extra = value.split()
+    return _has_pytest_xdist_flags(extra)
+
+
+def _ini_override_has_xdist(ini: str) -> bool:
+    return ini.startswith("addopts=") and _addopts_have_xdist(ini[len("addopts="):])
+
+
+def _has_pytest_xdist_flags(flags: Sequence[str]) -> bool:
+    """True when pytest flags enable pytest-xdist distribution (-n, --numprocesses, --dist).
+
+    The value of another option is never read as a flag, and neither are positional
+    arguments after a "--" separator. xdist options injected through
+    -o/--override-ini addopts=... count as well.
+    """
+    i = 0
+    n = len(flags)
+    while i < n:
+        arg = flags[i]
+        if arg == "--":
+            return False
+        if arg in ("-o", "--override-ini"):
+            if i + 1 < n and _ini_override_has_xdist(flags[i + 1]):
+                return True
+            i += 2
+            continue
+        if arg.startswith("--override-ini="):
+            if _ini_override_has_xdist(arg[len("--override-ini="):]):
+                return True
+            i += 1
+            continue
+        if arg in _PYTEST_VALUE_OPTS:
+            i += 2
+            continue
+        if _xdist_flag(arg):
+            return True
+        if not arg.startswith("--") and len(arg) > 2 and arg[:2] in _SHORT_VALUE_OPTS:
+            attached = arg[2:]
+            if arg[:2] == "-o" and _ini_override_has_xdist(attached.removeprefix("=")):
+                return True
+        i += 1
+    return False
 
 
 def passed_count(output: str) -> int | None:
@@ -161,7 +235,10 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
 
         if runner == "pytest":
             from mark_skeptic import evidence
-            if evidence.split_pytest_cmd(gate_cmd) is not None:
+            split = evidence.split_pytest_cmd(gate_cmd)
+            # The pytest observer cannot collect results from pytest-xdist workers, so
+            # xdist gates use the shell path and its "N passed" summary instead.
+            if split is not None and not _has_pytest_xdist_flags(split[1]):
                 res = evidence.observe(work, gate_cmd, timeout, env=base_env,
                                        allow_skipped=True, allow_deselected=True)
                 return _structured_result(res, timeout, baseline_count)

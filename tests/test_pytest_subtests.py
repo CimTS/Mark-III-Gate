@@ -429,3 +429,91 @@ def test_junit_corroboration_failing_subtest_and_all_skipped_gate_rejection():
     # All-skipped suite in gate mode (allow_skipped=True) must still fail closed as incomplete
     proc, raw = _raw_record(0, [["setup", "skipped"], ["teardown", "pass"]])
     assert evidence._classify(proc, raw, (PROD,), allow_skipped=True).outcome == "incomplete"
+
+
+
+# --- pytest-xdist gate commands fall back to the shell summary path ---
+
+@pytest.mark.parametrize("args", [
+    ["-n", "2"],
+    ["-n2"],
+    ["-n", "auto"],
+    ["-nauto"],
+    ["-nlogical"],
+    ["-n=2"],
+    ["--numprocesses", "4"],
+    ["--numprocesses=4"],
+    ["--dist", "loadscope"],
+    ["--dist=worksteal"],
+    ["-q", "-p", "no:cacheprovider", "-n", "8", "--ignore=tests/test_deploy_test_path.py"],
+    ["-o", "addopts=-n 2"],
+    ["--override-ini=addopts=-n auto"],
+])
+def test_xdist_flag_detector_positive(args):
+    assert gate._has_pytest_xdist_flags(args)
+
+
+@pytest.mark.parametrize("args", [
+    [],
+    ["-q", "-p", "no:cacheprovider"],
+    ["--no-header"],
+    ["--noconftest"],
+    ["-k", "test_numprocesses"],
+    ["-k", "-n"],
+    ["-m", "--dist"],
+    ["-k-n2"],
+    ["-o", "addopts=-q"],
+    ["tests/test_n2.py"],
+    ["-n2.py"],
+    ["--", "-n", "2"],
+    ["--", "--numprocesses=4"],
+])
+def test_xdist_flag_detector_negative(args):
+    assert not gate._has_pytest_xdist_flags(args)
+
+
+def test_gate_pytest_xdist_n2_counts_passed_and_respects_baseline(tmp_path: Path, monkeypatch):
+    pytest.importorskip("xdist")
+    (tmp_path / "test_two.py").write_text(
+        "def test_a():\n    assert True\n\n\ndef test_b():\n    assert True\n"
+    )
+
+    def no_observer(*args, **kwargs):
+        raise AssertionError("evidence.observe() must not run for a pytest-xdist gate")
+
+    monkeypatch.setattr(evidence, "observe", no_observer)
+    cmd = f"{sys.executable} -m pytest -q -p no:cacheprovider -n 2 test_two.py"
+
+    res = gate.run_gate(tmp_path, cmd, runner="pytest")
+    assert res.passed, res
+    assert res.count == 2
+
+    ok = gate.run_gate(tmp_path, cmd, baseline_count=2, runner="pytest")
+    assert ok.passed, ok
+    assert ok.count == 2
+    assert ok.dropped == 0
+
+    low = gate.run_gate(tmp_path, cmd, baseline_count=3, runner="pytest")
+    assert not low.passed, low
+    assert low.count == 2
+    assert low.dropped == 1
+    assert "2 passed, below the baseline of 3" in low.detail
+
+
+def test_gate_plain_pytest_still_uses_observer(tmp_path: Path, monkeypatch):
+    (tmp_path / "test_two.py").write_text(
+        "def test_a():\n    assert True\n\n\ndef test_b():\n    assert True\n"
+    )
+    calls = []
+    real = evidence.observe
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(evidence, "observe", spy)
+    res = gate.run_gate(tmp_path, f"{sys.executable} -m pytest -q -p no:cacheprovider test_two.py",
+                        baseline_count=2, runner="pytest")
+    assert res.passed, res
+    assert res.count == 2
+    assert len(calls) == 1
