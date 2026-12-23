@@ -3,12 +3,13 @@
 This file is executed as source text ("python -P -c <source> <fd> <pytest args>") inside
 the scratch tree, so it must depend on nothing but the standard library and pytest.
 
-Each collected case reports its setup/call/teardown outcomes. A failing call counts as an
-"assertion" only when the traceback stays within the test module from the test function
-down to a real assert statement, a stdlib unittest.TestCase assert* call/context manager,
-or a pytest.raises block that did not raise, as verified by parsing the test module's AST.
-Any other failure is attributed to the sha256 of the project file whose frame raised, so
-the parent can credit only exceptions raised from production files the patch changed.
+Each collected case reports its setup/call/teardown outcomes (plus any pytest 9 native subtest
+reports recorded inside the call phase). A failing call or subtest counts as an "assertion"
+only when the traceback stays within the test module from the test function down to a real
+assert statement, a stdlib unittest.TestCase assert* call/context manager, or a pytest.raises
+block that did not raise, as verified by parsing the test module's AST. Any other failure is
+attributed to the sha256 of the project file whose frame raised, so the parent can credit only
+exceptions raised from production files the patch changed.
 """
 
 import ast
@@ -31,6 +32,7 @@ def main():
     write = os.write
     reporters = (json.dump, json.dumps, sys.exit)
     rows = {}
+    pending = {}
     problems = set()
     finished = []
 
@@ -39,6 +41,10 @@ def main():
     internals = Path(_pytest.__file__).resolve().parent
     unittest_dir = Path(unittest.__file__).resolve().parent
     unittest_files = frozenset({unittest_dir / "case.py", unittest_dir / "_log.py"})
+    try:
+        from _pytest.subtests import SubtestReport
+    except ImportError:
+        SubtestReport = ()
 
     def test_side(path, root, item):
         if path == Path(str(item.path)).absolute():
@@ -152,6 +158,7 @@ def main():
                 if key in rows:
                     problems.add("duplicate")
                 rows[key] = []
+                pending[key] = []
 
         def pytest_sessionfinish(self, session, exitstatus):
             finished.append(int(exitstatus))
@@ -185,11 +192,33 @@ def main():
                             call.excinfo.value, (ImportError, SyntaxError)
                         ):
                             outcome = "callfail"
-            rows[item.nodeid].append([call.when, outcome])
+            queue = pending.get(item.nodeid)
+            if queue is None:
+                problems.add("incomplete")
+            else:
+                queue.append((call.when, outcome))
             return report
 
+        def pytest_runtest_logreport(self, report):
+            key = report.nodeid
+            queue = pending.get(key)
+            if not queue:
+                problems.add("incomplete")
+                return
+            when, outcome = queue.pop(0)
+            if when != report.when:
+                problems.add("incomplete")
+                return
+            if isinstance(report, SubtestReport):
+                if report.when != "call":
+                    problems.add("incomplete")
+                    return
+                rows[key].append(["subtest", outcome])
+            else:
+                rows[key].append([when, outcome])
+
     rc = int(pytest.main(sys.argv[1:], plugins=[Observer()]))
-    if finished != [rc] or any(
+    if finished != [rc] or any(pending.values()) or any(
         a is not b for a, b in zip(reporters, (json.dump, json.dumps, sys.exit))
     ):
         problems.add("incomplete")

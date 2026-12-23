@@ -175,6 +175,17 @@ The targeted test command defaults to the Python test files the patch changed
 (`<python> -m pytest -q -p no:cacheprovider <changed test files>`). An explicit `--test-cmd`
 must be a pytest command; with the `pytest` runner, other commands get no red-first credit.
 
+Native pytest 9 subtests (`subtests` fixture and `unittest.TestCase.subTest`) are supported
+without inflating parent counts:
+
+- Each completed passing collected parent is counted once (parameterized cases remain distinct)
+  for `--baseline-count`; subtest totals are reported separately.
+- A verified assertion failure inside a subtest establishes red and kills relevant mutants even
+  when later sibling subtests pass. Setup/teardown errors, skipped/xfailed subtests in red-first
+  or mutation runs, unexplained extra non-subtest calls, and exit-status contradictions still
+  fail closed as `incomplete`.
+- Compatible with pytest 8 (without native subtests) and pytest 9 (with native subtests).
+
 ### Node.js (`node --test`)
 
 Without `--test-cmd`, the targeted command is
@@ -248,6 +259,10 @@ JUnit XML written by that invocation is accepted:
   same test cases kills the mutant; incomplete runs are errors, never kills.
 - **Full-suite gate:** validates fresh JUnit XML the same way; `--baseline-count` compares
   against the executed passing cases.
+- **Subtests and count mismatches:** generic JUnit XML validation stays strict and never infers
+  subtests from a `tests` vs `<testcase>` count difference alone. Without same-run observer
+  corroboration, ambiguous XML fails closed as `incomplete` with the declared vs observed counts
+  and guidance to use the native `pytest` runner (`--runner pytest` without `--junit-dir`).
 
 ### TAP (`--runner tap`)
 

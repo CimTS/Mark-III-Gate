@@ -3,8 +3,8 @@
 Before each test command runs, stale JUnit XML reports in the configured report directories are
 deleted and a filesystem mtime floor is recorded. Only fresh, well-formed, internally consistent
 JUnit XML reports written by that invocation are accepted. Missing report directories, stale or
-malformed XML, zero executed cases, all-skipped runs, <error> elements, and rc/count mismatches
-fail closed as "incomplete".
+malformed XML, zero executed cases, all-skipped runs, <error> elements, count mismatches without
+same-run corroboration, and rc/count mismatches fail closed as "incomplete".
 """
 from __future__ import annotations
 
@@ -14,15 +14,27 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from mark_skeptic.evidence import CaseRun
+from mark_skeptic.evidence import CaseRun, SubtestCounts
 from mark_skeptic.generic_observer import run_build
 from mark_skeptic.proc import run
 
 _LIMIT = 8 * 1024 * 1024
 _SKIP_DIRS = frozenset({".git", ".tmp"})
 _XXE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_NATIVE_PYTEST_GUIDANCE = (
+    "XML alone cannot distinguish subtests from missing testcases — "
+    "use native pytest (--runner pytest without --junit-dir) for pytest subtests"
+)
+
+
+@dataclass(frozen=True)
+class JUnitCorroboration:
+    """Trustworthy same-run observer corroboration required to reconcile JUnit subtest totals."""
+    parent_cases: frozenset[str]
+    subtests: SubtestCounts = field(default_factory=SubtestCounts)
 
 
 def resolve_report_dirs(work: Path, env: dict[str, str] | None,
@@ -133,10 +145,27 @@ def counts_match(element: ET.Element, **observed: int) -> bool:
                for key, value in observed.items())
 
 
+def _count_mismatch_detail(element: ET.Element, **observed: int) -> str:
+    """Return a clear diagnostic when declared XML counters disagree with observed elements."""
+    for key, expected in observed.items():
+        if key not in element.attrib:
+            continue
+        raw = element.get(key)
+        parsed = _parse_nonneg_int(raw)
+        if parsed != expected:
+            noun = "testcase(s)" if key == "tests" else key
+            base = f"JUnit XML count mismatch: declared {key}={raw}, observed {expected} {noun}"
+            if key == "tests" and parsed is not None and parsed > expected:
+                return f"{base}; {_NATIVE_PYTEST_GUIDANCE}"
+            return base
+    return ""
+
+
 def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]], *,
                        timed_out: bool = False,
                        require_classname: bool = False,
-                       failure_validator: Callable[[str, ET.Element], bool] | None = None) -> CaseRun:
+                       failure_validator: Callable[[str, ET.Element], bool] | None = None,
+                       corroboration: JUnitCorroboration | None = None) -> CaseRun:
     """Strictly classify a completed test invocation from fresh JUnit XML bytes."""
     invalid = CaseRun(rc, out, "incomplete")
     if timed_out or rc < 0 or rc in (124, 126, 127) or rc > 125:
@@ -145,6 +174,14 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
         return invalid
     total_bytes = sum(len(data) for _, data in xml_docs)
     if total_bytes == 0 or total_bytes > _LIMIT:
+        return invalid
+    if corroboration is not None and (
+        not isinstance(corroboration, JUnitCorroboration)
+        or not corroboration.parent_cases
+        or corroboration.subtests.passed < 0
+        or corroboration.subtests.failed < 0
+        or corroboration.subtests.skipped < 0
+    ):
         return invalid
 
     all_cases: set[str] = set()
@@ -167,6 +204,9 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
         else:
             return invalid
 
+        reconcile = corroboration is not None and len(xml_docs) == 1 and len(suites) == 1
+        sub_counts = corroboration.subtests if reconcile else SubtestCounts()
+
         # Each document can have a separate aggregate, even in a multi-file run.
         prior_cases, prior_failures, prior_errors, prior_skips = len(all_cases), failed, errored, skipped
         for suite in suites:
@@ -181,7 +221,7 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
                 prefix = classname or suite_name
                 case_id = f"{prefix}#{name}" if prefix else name
                 if case_id in all_cases:
-                    return invalid
+                    return CaseRun(rc, out, "incomplete", detail=f"JUnit XML duplicate testcase: {case_id}")
                 all_cases.add(case_id)
 
                 skipped_els = [c for c in tc if c.tag == "skipped"]
@@ -211,14 +251,32 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
                     continue
                 passed += 1
 
-            if not counts_match(suite, tests=len(tcs), failures=suite_failures,
-                                errors=suite_errors, skipped=suite_skipped):
-                return invalid
-        if root.tag == "testsuites" and not counts_match(
-            root, tests=len(all_cases) - prior_cases, failures=failed - prior_failures,
-            errors=errored - prior_errors, skipped=skipped - prior_skips,
-        ):
-            return invalid
+            mismatch = _count_mismatch_detail(
+                suite,
+                tests=len(tcs) + sub_counts.total,
+                failures=suite_failures + sub_counts.failed,
+                errors=suite_errors,
+                skipped=suite_skipped + sub_counts.skipped,
+            )
+            if mismatch:
+                return CaseRun(rc, out, "incomplete", detail=mismatch)
+        if root.tag == "testsuites":
+            root_mismatch = _count_mismatch_detail(
+                root,
+                tests=(len(all_cases) - prior_cases) + sub_counts.total,
+                failures=(failed - prior_failures) + sub_counts.failed,
+                errors=errored - prior_errors,
+                skipped=(skipped - prior_skips) + sub_counts.skipped,
+            )
+            if root_mismatch:
+                return CaseRun(rc, out, "incomplete", detail=root_mismatch)
+
+    if corroboration is not None and all_cases != corroboration.parent_cases:
+        return CaseRun(
+            rc, out, "incomplete",
+            detail=(f"JUnit XML parent set mismatch: expected {len(corroboration.parent_cases)} "
+                    f"corroborated parent(s), observed {len(all_cases)}"),
+        )
 
     total = passed + failed + errored + skipped
     executed = passed + failed + errored
@@ -226,12 +284,13 @@ def classify_junit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
         return invalid
     if errored > 0 or non_assertion > 0:
         return invalid
+    reported_subtests = corroboration.subtests if corroboration is not None else SubtestCounts()
     if rc == 0:
         if failed == 0 and passed > 0:
-            return CaseRun(0, out, "pass", frozenset(executed_cases))
+            return CaseRun(0, out, "pass", frozenset(executed_cases), subtests=reported_subtests)
         return invalid
     if failed > 0:
-        return CaseRun(rc, out, "assertion", frozenset(executed_cases))
+        return CaseRun(rc, out, "assertion", frozenset(executed_cases), subtests=reported_subtests)
     return invalid
 
 
@@ -240,7 +299,8 @@ def observe_with_discovery(work: Path, test_cmd: str, timeout: float, env=None, 
                            build_cmd: str | None = None,
                            build_timeout: float | None = None,
                            require_classname: bool = False,
-                           failure_validator: Callable[[str, ET.Element], bool] | None = None) -> CaseRun:
+                           failure_validator: Callable[[str, ET.Element], bool] | None = None,
+                           corroboration: JUnitCorroboration | None = None) -> CaseRun:
     """Clean reports, optionally build, run test_cmd, and classify only fresh JUnit XML."""
     if not test_cmd or not test_cmd.strip():
         return CaseRun(127, "", "unsupported")
@@ -286,12 +346,14 @@ def observe_with_discovery(work: Path, test_cmd: str, timeout: float, env=None, 
         xml_docs.append((xml_path.name, data))
 
     return classify_junit_xml(proc.rc, proc.out, xml_docs, timed_out=proc.timed_out,
-                              require_classname=require_classname, failure_validator=failure_validator)
+                              require_classname=require_classname, failure_validator=failure_validator,
+                              corroboration=corroboration)
 
 
 def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
             junit_dir: str | Path | None = None, report_dirs: Iterable[str | Path] = (),
-            build_cmd: str | None = None, build_timeout: float | None = None) -> CaseRun:
+            build_cmd: str | None = None, build_timeout: float | None = None,
+            corroboration: JUnitCorroboration | None = None) -> CaseRun:
     """Run test_cmd and classify fresh JUnit XML strictly from junit_dir / MARK_SKEPTIC_JUNIT_DIR."""
     if not test_cmd or not test_cmd.strip():
         return CaseRun(127, "", "unsupported")
@@ -308,4 +370,5 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
         discover_fn=lambda: discover_xmls_in_dirs(dirs, root=work),
         build_cmd=build_cmd, build_timeout=build_timeout,
         require_classname=False, failure_validator=None,
+        corroboration=corroboration,
     )
