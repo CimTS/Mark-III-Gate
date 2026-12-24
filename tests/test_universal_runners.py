@@ -709,7 +709,9 @@ def test_mutant_workers_bounds_and_end_to_end(make_repo, run_cli, fake_llm):
     args = cli.build_parser().parse_args(["--base", "HEAD", "--mutant-workers", "16"])
     assert args.mutant_workers == 16
     args_def = cli.build_parser().parse_args(["--base", "HEAD"])
-    assert args_def.mutant_workers == 4
+    assert args_def.mutant_workers is None
+    assert mutants.default_mutant_workers("pytest") == 4
+    assert mutants.default_mutant_workers("unity") == 1
 
     repo, base_sha, head_sha = make_repo(
         {"calc.sh": "add() {\n  echo $(( $1 - $2 ))\n}\n"},

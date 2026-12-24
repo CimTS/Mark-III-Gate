@@ -142,8 +142,9 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--llm-num-ctx", type=int, default=raw_num_ctx or None, metavar="N",
                    help=f"Ollama context window size (options.num_ctx; env fallback: {llm.NUM_CTX_ENV})")
     m.add_argument("--max-mutants", type=int, default=mutants.MAX_MUTANTS, metavar="N")
-    m.add_argument("--mutant-workers", type=_mutant_workers, default=mutants.MAX_WORKERS, metavar="N",
-                   help=f"parallel mutant workers, 1..{mutants.MAX_WORKERS_LIMIT} (default: {mutants.MAX_WORKERS})")
+    m.add_argument("--mutant-workers", type=_mutant_workers, default=None, metavar="N",
+                   help=f"parallel mutant workers, 1..{mutants.MAX_WORKERS_LIMIT} "
+                        f"(default: 1 for unity/unreal, {mutants.MAX_WORKERS} otherwise)")
     m.add_argument("--no-llm", action="store_true", help="skip LLM mutation testing")
     m.add_argument("--allow-deterministic-only", action="store_true",
                    help="accept REAL without LLM mutation evidence (pure CI mode)")
