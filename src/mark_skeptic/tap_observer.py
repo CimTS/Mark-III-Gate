@@ -190,6 +190,19 @@ def observe(work, test_cmd: str, timeout: float, env=None, *, changed=(),
         failed = run_build(work, build_cmd, btimeout, env)
         if failed is not None:
             return failed
+    # 'cmd && check' runs the TAP command alone so a trailing check's output cannot break the
+    # strict TAP parse; each later '&&' segment must then exit 0.
+    from mark_skeptic.node_observer import split_shell_chain
+    chain = split_shell_chain(test_cmd)
+    rest: list[str] = []
+    if chain is not None and len(chain) > 1:
+        test_cmd, rest = chain[0], chain[1:]
     shell = shutil.which("bash") or "sh"
     proc = run([shell, "-c", test_cmd], cwd=work, timeout=timeout, env=merged)
-    return classify_tap(proc.rc, proc.out, timed_out=proc.timed_out)
+    result = classify_tap(proc.rc, proc.out, timed_out=proc.timed_out)
+    if rest and result.ok:
+        for seg in rest:
+            check = run([shell, "-c", seg], cwd=work, timeout=timeout, env=merged)
+            if not check.ok:
+                return CaseRun(check.rc, check.out, "incomplete")
+    return result
