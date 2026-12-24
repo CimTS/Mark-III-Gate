@@ -287,7 +287,7 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
                         parsed = node_observer.parse_tap(res.out) if res.ok else None
                         return res, parsed[1]["pass"] if parsed is not None else len(res.cases)
                     return _structured_gate(work, first, rest, timeout, baseline_count, base_env, observe_node)
-                if rest:
+                if rest and any(node_observer.split_node_cmd(seg) is not None for seg in rest):
                     return _unsupported_shell("gate command chains '&&' before the node test command")
 
         if runner == "pytest":

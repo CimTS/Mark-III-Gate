@@ -338,6 +338,31 @@ def select_runner(requested: str, changed, test_cmd: str | None, work: Path | No
     return "pytest"
 
 
+_TYPED_RUNNER_TEST_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "pytest": (".py",),
+    "node": (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"),
+    "unity": (".cs", ".cs.meta"),
+    "godot": (".gd", ".gd.uid"),
+    "java": (".java", ".kt", ".kts", ".groovy"),
+}
+
+
+def runner_test_mismatch(runner: str, changed, *, test_globs: tuple[str, ...] = ()) -> str:
+    """Return a finding when a typed runner cannot execute any changed test file."""
+    suffixes = _TYPED_RUNNER_TEST_SUFFIXES.get(runner)
+    if not suffixes:
+        return ""
+    changed_tests = [
+        p for p in changed
+        if scope.is_test_file(p, multilang=True, test_globs=test_globs)
+    ]
+    if not changed_tests:
+        return ""
+    if any(p.lower().endswith(suffixes) for p in changed_tests):
+        return ""
+    return f"runner '{runner}' cannot execute any changed test file(s): {', '.join(changed_tests)}"
+
+
 def _java_test_class(path: str) -> str:
     parts = PurePosixPath(path).parts
     for i in range(len(parts) - 2):
@@ -510,6 +535,16 @@ def pipeline(args, root: Path) -> Evidence:
         test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python, test_globs=test_globs)
 
     if test_cmd:
+        mismatch = runner_test_mismatch(runner, ident.changed, test_globs=test_globs)
+        if mismatch:
+            return Evidence(
+                ident, sc,
+                llm=LlmStatus(want_llm, args.llm_api, args.llm_model or "",
+                              skipped="runner/test mismatch"),
+                allow_deterministic_only=allow,
+                test_only=test_only,
+                runner_mismatch=mismatch,
+            )
         if test_only:
             red = red_first.check_test_only(work, ident.base, ident.changed, test_cmd, args.test_timeout,
                                             runner=runner, build_cmd=args.build_cmd,

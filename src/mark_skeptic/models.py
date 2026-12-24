@@ -100,6 +100,7 @@ class Evidence:
     usage: RunUsage | None = None
     test_only: bool = False
     non_test_files: tuple[str, ...] = ()
+    runner_mismatch: str = ""
 
 
 @dataclass(frozen=True)

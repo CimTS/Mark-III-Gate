@@ -103,6 +103,8 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
             "--test-only requires a test-only diff, but patch modifies non-test file(s): "
             + ", ".join(ev.non_test_files)
         )
+    if ev.runner_mismatch:
+        suspicious.append(one_line(ev.runner_mismatch))
     if not ev.scope.declared:
         notes.append("no scope declared (--allowed-files / --allowed-globs); file scope not enforced")
     llm = ev.llm
