@@ -19,11 +19,12 @@ import re
 import shlex
 import shutil
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
-from mark_skeptic import junit_observer, scope
+from mark_skeptic import junit_observer, node_observer, scope
 from mark_skeptic.evidence import CaseRun
 from mark_skeptic.generic_observer import run_build
 from mark_skeptic.proc import run
@@ -228,6 +229,41 @@ def _segment_result_path(segment: Sequence[str]) -> str | None:
     return None
 
 
+def _is_unity_test_segment(seg: Sequence[str]) -> bool:
+    return _segment_is_unity_cli_test(seg) or any(tok.lower() == "-runtests" for tok in seg)
+
+
+def _plan_unity_chain(
+    test_cmd: str, work: Path, lookup: Mapping[str, str], targets: tuple[Path, ...],
+) -> tuple[list[str], list[tuple[str, Path]], list[str]] | None:
+    """Split a '&&'-only command into (prereqs, unity_test_segments, trailing_checks)."""
+    chain = node_observer.split_shell_chain(test_cmd)
+    if chain is None or len(chain) < 2:
+        return None
+    prereqs: list[str] = []
+    unity_pairs: list[tuple[str, Path]] = []
+    trailing: list[str] = []
+    for seg_cmd in chain:
+        try:
+            seg_args = shlex.split(seg_cmd)
+        except ValueError:
+            return None
+        if _is_unity_test_segment(seg_args):
+            if trailing:
+                return None
+            target = _resolve_result_path(_segment_result_path(seg_args), work, lookup)
+            if target is None:
+                return None
+            unity_pairs.append((seg_cmd, target))
+        elif unity_pairs:
+            trailing.append(seg_cmd)
+        else:
+            prereqs.append(seg_cmd)
+    if tuple(t for _, t in unity_pairs) != targets:
+        return None
+    return prereqs, unity_pairs, trailing
+
+
 def extract_test_results_paths(test_cmd: str, work: Path, env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
     """Every NUnit XML result path written by a shell line that runs two or more Unity test commands.
 
@@ -243,23 +279,15 @@ def extract_test_results_paths(test_cmd: str, work: Path, env: Mapping[str, str]
         return ()
     lookup = os.environ if env is None else env
     segments = _split_shell_segments(args)
-    unity_segments = [
-        seg for seg in segments
-        if _segment_is_unity_cli_test(seg) or any(
-            tok.lower() in ("-runtests",) for tok in seg
-        )
-    ]
+    unity_segments = [seg for seg in segments if _is_unity_test_segment(seg)]
     if len(unity_segments) < 2:
         return ()
     paths: list[Path] = []
     for seg in unity_segments:
         resolved = _resolve_result_path(_segment_result_path(seg), work, lookup)
-        if resolved is None:
+        if resolved is None or resolved in paths:
             return ()
-        if resolved not in paths:
-            paths.append(resolved)
-    if len(paths) < 2:
-        return ()
+        paths.append(resolved)
     return tuple(paths)
 
 
@@ -609,16 +637,87 @@ def _read_fresh_xml(target: Path, floor_ns: int, safe_clean_roots: Sequence[Path
     return data
 
 
+def _read_target_xml(target: Path, floor_ns: int, pre_stats: Mapping[Path, tuple[int, int]],
+                     safe_clean_roots: Sequence[Path]) -> bytes | None:
+    data = _read_fresh_xml(target, floor_ns, safe_clean_roots)
+    if data is None:
+        return None
+    try:
+        st = target.stat()
+    except OSError:
+        return None
+    if pre_stats.get(target) == (st.st_mtime_ns, st.st_size):
+        return None
+    return data
+
+
+def _run_aux_segments(work: Path, shell: str, segments: Sequence[str], deadline: float,
+                      merged: dict[str, str], outputs: list[str]) -> CaseRun | None:
+    for seg_cmd in segments:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return CaseRun(124, "\n".join(outputs), "incomplete")
+        proc = run([shell, "-c", seg_cmd], cwd=work, timeout=remaining, env=merged)
+        if proc.out:
+            outputs.append(proc.out)
+        if proc.timed_out or proc.rc != 0:
+            return CaseRun(proc.rc, "\n".join(outputs), "incomplete")
+    return None
+
+
+def _run_unity_chain(
+    work: Path, shell: str, plan: tuple[list[str], list[tuple[str, Path]], list[str]],
+    timeout: float, merged: dict[str, str], floor_ns: int,
+    pre_stats: Mapping[Path, tuple[int, int]], safe_clean_roots: Sequence[Path], *,
+    changed=(),
+) -> CaseRun:
+    prereqs, unity_pairs, trailing = plan
+    deadline = time.monotonic() + timeout
+    outputs: list[str] = []
+
+    failed = _run_aux_segments(work, shell, prereqs, deadline, merged, outputs)
+    if failed is not None:
+        return failed
+
+    overall_rc = 0
+    xml_docs: list[tuple[str, bytes]] = []
+    for seg_cmd, target in unity_pairs:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return CaseRun(124, "\n".join(outputs), "incomplete")
+        proc = run([shell, "-c", seg_cmd], cwd=work, timeout=remaining, env=merged)
+        if proc.out:
+            outputs.append(proc.out)
+        data = _read_target_xml(target, floor_ns, pre_stats, safe_clean_roots)
+        if data is None:
+            return CaseRun(proc.rc, "\n".join(outputs), "incomplete")
+        seg_res = classify_nunit_xml(
+            proc.rc, proc.out, [(target.name, data)], changed=changed, timed_out=proc.timed_out,
+        )
+        if seg_res.outcome == "incomplete":
+            return CaseRun(proc.rc, "\n".join(outputs), "incomplete")
+        xml_docs.append((target.name, data))
+        if proc.rc != 0 and overall_rc == 0:
+            overall_rc = proc.rc
+
+    if overall_rc == 0:
+        failed = _run_aux_segments(work, shell, trailing, deadline, merged, outputs)
+        if failed is not None:
+            return failed
+
+    return classify_nunit_xml(overall_rc, "\n".join(outputs), xml_docs, changed=changed, timed_out=False)
+
+
 def _observe_multi(work: Path, test_cmd: str, timeout: float, merged: dict[str, str],
                    targets: tuple[Path, ...], work_resolved: Path, safe_clean_roots: list[Path], *,
                    changed=(), build_cmd: str | None = None) -> CaseRun:
     """Run a shell line with several Unity test commands and classify every result file together.
 
     Each named result file is removed before the run (when it sits under the work tree or temp
-    dirs) so a stale report cannot stand in for a suite that did not run. Every fresh report that
-    exists afterwards is classified. A suite skipped by `&&` after an earlier failure leaves no
-    report, which is fine when the reports that exist show the failure; a non-zero exit with no
-    failing case in any report, or a zero exit with a missing report, stays incomplete.
+    dirs) so a stale report cannot stand in for a suite that did not run. For `&&`-chained
+    Unity test suites, every Unity test segment runs even if an earlier suite fails tests, so
+    reverted and mutated runs report the full combined case set for red-first and mutation checks
+    while each segment's exit code and fresh report are still validated fail-closed.
     """
     pre_stats: dict[Path, tuple[int, int]] = {}
     for target in targets:
@@ -636,6 +735,13 @@ def _observe_multi(work: Path, test_cmd: str, timeout: float, merged: dict[str, 
     floor_ns = min(_safe_floor_ns(t.parent, work_resolved) for t in targets)
 
     shell = shutil.which("bash") or "sh"
+    plan = _plan_unity_chain(test_cmd, work_resolved, merged, targets)
+    if plan is not None:
+        return _run_unity_chain(
+            work, shell, plan, timeout, merged, floor_ns, pre_stats, safe_clean_roots,
+            changed=changed,
+        )
+
     proc = run([shell, "-c", test_cmd], cwd=work, timeout=timeout, env=merged)
     if proc.timed_out or _CS_COMPILE_ERROR_RE.search(proc.out):
         return CaseRun(proc.rc, proc.out, "incomplete")
@@ -645,16 +751,8 @@ def _observe_multi(work: Path, test_cmd: str, timeout: float, merged: dict[str, 
     xml_docs: list[tuple[str, bytes]] = []
     missing = 0
     for target in targets:
-        data = _read_fresh_xml(target, floor_ns, safe_clean_roots)
+        data = _read_target_xml(target, floor_ns, pre_stats, safe_clean_roots)
         if data is None:
-            missing += 1
-            continue
-        try:
-            st = target.stat()
-        except OSError:
-            missing += 1
-            continue
-        if pre_stats.get(target) == (st.st_mtime_ns, st.st_size):
             missing += 1
             continue
         xml_docs.append((target.name, data))
