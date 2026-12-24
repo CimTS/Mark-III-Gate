@@ -98,6 +98,8 @@ class Evidence:
     error: str = ""  # preflight / infrastructure failure
     hygiene: tuple[str, ...] = ()
     usage: RunUsage | None = None
+    test_only: bool = False
+    non_test_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

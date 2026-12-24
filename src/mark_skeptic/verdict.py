@@ -98,10 +98,17 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
         suspicious.append(f"identity: {one_line(ident.detail)}")
     if ev.scope.stray:
         suspicious.append("diff touches files outside the declared scope: " + ", ".join(ev.scope.stray))
+    if ev.test_only and ev.non_test_files:
+        suspicious.append(
+            "--test-only requires a test-only diff, but patch modifies non-test file(s): "
+            + ", ".join(ev.non_test_files)
+        )
     if not ev.scope.declared:
         notes.append("no scope declared (--allowed-files / --allowed-globs); file scope not enforced")
     llm = ev.llm
-    if not llm.requested:
+    if ev.test_only:
+        notes.append("test-only mode: base-vs-head test verification only; LLM mutation testing skipped")
+    elif not llm.requested:
         if allow:
             notes.append("deterministic-only mode: LLM mutation testing skipped")
         else:
@@ -135,7 +142,7 @@ def decide(ev: Evidence) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
             weak.append(f"revert-the-fix did not go red: {one_line(red.detail)}")
         if not red.green:
             weak.append(one_line(red.detail) or "targeted tests do not pass on the patched tree")
-    if llm.requested and not llm.error and not llm.skipped:
+    if not ev.test_only and llm.requested and not llm.error and not llm.skipped:
         weak += [
             f"mutant {m.spec.id} {m.status} ({m.spec.path}{f':{m.line}' if m.line else ''}): "
             f"{one_line(m.detail)[:80] if m.detail else delta_summary(m.spec.old, m.spec.new, width=80)}"

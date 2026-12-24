@@ -349,36 +349,109 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
         return RedFirstResult(True, False, restored.ok,
                               "targeted tests still pass with the fix reverted (tautological)", got, n)
     if got not in ("assertion", "production"):
-        if got == "callfail":
-            if runner == "generic":
-                base_msg = (
-                    "reverted run lacks a verified behavioral failure "
-                    "(test binary crashed with a fatal signal such as SIGSEGV/SIGILL/SIGBUS/SIGFPE "
-                    "instead of failing an assertion)"
-                )
-            else:
-                assertion_hint = _assertion_callfail_hint(reverted.out)
-                if assertion_hint:
-                    base_msg = (
-                        "reverted run lacks a verified behavioral failure "
-                        "(AssertionError was raised outside the accepted test/helper assertion path; "
-                        "use an assert statement or unittest self.assert* in the test file instead of "
-                        "raise AssertionError or an external helper module)"
-                    )
-                    return RedFirstResult(True, False, restored.ok, f"{base_msg}; cause: {assertion_hint}", got, n)
-                base_msg = (
-                    "reverted run lacks a verified behavioral failure "
-                    "(test raised a non-assertion exception; use assert with .get() or None checks "
-                    "instead of uncaught KeyError/AttributeError/IndexError)"
-                )
-        else:
-            base_msg = (
-                "reverted run lacks a verified behavioral failure (setup, import, "
-                "collection, deselection or unsupported runner)"
-            )
-        hint = reverted.detail or _reverted_error_hint(reverted.out)
-        msg = f"{base_msg}; cause: {hint}" if hint else base_msg
+        msg = _unverified_failure_detail(reverted, runner)
         return RedFirstResult(True, False, restored.ok, msg, got, n)
     if restored.ok and reverted.cases != restored.cases:
         return RedFirstResult(True, False, False, "test collection changed between revisions", got, n)
+    return RedFirstResult(True, True, restored.ok, detail, got, n)
+
+
+def _unverified_failure_detail(reverted, runner: str) -> str:
+    got = reverted.outcome
+    if got == "callfail":
+        if runner == "generic":
+            base_msg = (
+                "reverted run lacks a verified behavioral failure "
+                "(test binary crashed with a fatal signal such as SIGSEGV/SIGILL/SIGBUS/SIGFPE "
+                "instead of failing an assertion)"
+            )
+        else:
+            assertion_hint = _assertion_callfail_hint(reverted.out)
+            if assertion_hint:
+                base_msg = (
+                    "reverted run lacks a verified behavioral failure "
+                    "(AssertionError was raised outside the accepted test/helper assertion path; "
+                    "use an assert statement or unittest self.assert* in the test file instead of "
+                    "raise AssertionError or an external helper module)"
+                )
+                return f"{base_msg}; cause: {assertion_hint}"
+            base_msg = (
+                "reverted run lacks a verified behavioral failure "
+                "(test raised a non-assertion exception; use assert with .get() or None checks "
+                "instead of uncaught KeyError/AttributeError/IndexError)"
+            )
+    else:
+        base_msg = (
+            "reverted run lacks a verified behavioral failure (setup, import, "
+            "collection, deselection or unsupported runner)"
+        )
+    hint = reverted.detail or _reverted_error_hint(reverted.out)
+    return f"{base_msg}; cause: {hint}" if hint else base_msg
+
+
+def _partition_changed(work: Path, base: str, changed) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    '''Split changed paths into (existed_in_base, added_in_head) via git diff --name-status.'''
+    res = git(work, "diff", "--name-status", "--no-renames", "-z", base, "HEAD")
+    if not res.ok:
+        raise RuntimeError("scratch git diff --name-status failed")
+    tokens = res.out.split("\0")
+    added: set[str] = set()
+    i = 0
+    while i + 1 < len(tokens):
+        status = tokens[i]
+        path = tokens[i + 1]
+        i += 2
+        if not status:
+            break
+        if status == "A":
+            added.add(path)
+    base_paths = tuple(p for p in changed if p not in added)
+    added_paths = tuple(p for p in changed if p in added)
+    return base_paths, added_paths
+
+
+def check_test_only(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_TIMEOUT, *,
+                    runner: str = "pytest", build_cmd: str | None = None,
+                    build_timeout: float | None = None, junit_dir: str | None = None,
+                    nunit_xml: str | None = None, engine_dir: str | None = None) -> RedFirstResult:
+    '''Test-only base-vs-head check: restore modified/deleted base files while keeping added tests.'''
+    base_paths, added_paths = _partition_changed(work, base, changed)
+    try:
+        if base_paths:
+            _checked_git(work, "restore", f"--source={base}", "--staged", "--worktree", "--",
+                         *(f":(literal){path}" for path in base_paths))
+            reverted = run_tests(work, test_cmd, timeout=timeout, runner=runner,
+                                 build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                                 nunit_xml=nunit_xml, engine_dir=engine_dir)
+        else:
+            reverted = None
+    finally:
+        restore(work)
+    try:
+        restored = run_tests(work, test_cmd, timeout=timeout, runner=runner,
+                             build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                             nunit_xml=nunit_xml, engine_dir=engine_dir)
+    finally:
+        restore(work)
+    n = len(restored.cases)
+    detail = "" if restored.ok else (
+        f"targeted tests did not complete cleanly on the patched tree ({restored.detail})"
+        if restored.detail else "targeted tests did not complete cleanly on the patched tree"
+    )
+    if reverted is None:
+        return RedFirstResult(False, False, restored.ok,
+                              detail or "no modified or deleted test file to verify against base", "", n)
+    got = reverted.outcome
+    if reverted.ok:
+        return RedFirstResult(True, False, restored.ok,
+                              "targeted tests still pass on base (tautological)", got, n)
+    accepted = ("assertion", "production", "callfail") if (not added_paths and runner != "generic") else (
+        "assertion", "production"
+    )
+    if got not in accepted:
+        msg = _unverified_failure_detail(reverted, runner)
+        return RedFirstResult(True, False, restored.ok, msg, got, n)
+    if restored.ok and not reverted.cases.issubset(restored.cases):
+        return RedFirstResult(True, False, False,
+                              "test cases present on base were dropped or renamed in the patch", got, n)
     return RedFirstResult(True, True, restored.ok, detail, got, n)

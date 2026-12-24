@@ -97,7 +97,13 @@ def is_language_test_path(path: str, test_globs: Iterable[str] = ()) -> bool:
     matched = _matches_test_globs(path, test_globs)
     if matched is not None:
         return matched
-    p = PurePosixPath(normalize(path))
+    norm = normalize(path)
+    low_norm = norm.lower()
+    if low_norm.endswith(".gd.uid"):
+        return is_godot_test_path(norm[:-4])
+    if low_norm.endswith(".cs.meta"):
+        return is_unity_test_path(norm[:-5])
+    p = PurePosixPath(norm)
     if p.suffix.lower() == ".gd":
         return is_godot_test_path(path)
     if is_test_path(path) or is_java_test_path(path) or is_unity_test_path(path):
