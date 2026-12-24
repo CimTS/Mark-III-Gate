@@ -131,6 +131,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="minimum passed test count the gate must report (pytest summary, JUnit/NUnit XML, "
                    "Godot, TAP, or node); fewer counts as dropped tests")
     t.add_argument("--gate-timeout", type=float, default=gate.GATE_TIMEOUT, metavar="S")
+    t.add_argument("--test-only", action="store_true",
+                   help="verify a test-only patch (zero production files changed): enforces test-only "
+                        "scope, runs base-vs-head behavioral verification and full-suite gate, and "
+                        "skips LLM mutation testing")
     m = p.add_argument_group("mutation testing")
     m.add_argument("--llm-url", default=env("MARK_SKEPTIC_LLM_URL"),
                    help="Ollama base URL (http://host:11434) or OpenAI-compatible base (http://host:8080/v1)")
@@ -460,14 +464,29 @@ def pipeline(args, root: Path) -> Evidence:
     work, ident = sandbox.prepare(args.repo, args.base, root, head=head, patch=args.patch,
                                   deps_repo=args.deps_repo)
     allow = args.allow_deterministic_only
+    test_only = bool(getattr(args, "test_only", False))
     want_llm = not args.no_llm and bool(args.llm_url)
     llm_status = LlmStatus(want_llm, args.llm_api, args.llm_model or "")
     if not ident.ok:
-        return Evidence(ident, llm=llm_status, allow_deterministic_only=allow)
+        return Evidence(ident, llm=llm_status, allow_deterministic_only=allow, test_only=test_only)
     sc = scope.check(ident.changed, args.allowed_files, args.allowed_globs)
     if sc.stray:
-        return Evidence(ident, sc, llm=llm_status, allow_deterministic_only=allow)
+        return Evidence(ident, sc, llm=llm_status, allow_deterministic_only=allow, test_only=test_only)
     test_globs = tuple(args.test_globs)
+    if test_only:
+        non_test = tuple(sorted(
+            p for p in ident.changed
+            if not scope.is_test_file(p, multilang=True, test_globs=test_globs)
+        ))
+        if non_test:
+            return Evidence(
+                ident, sc,
+                llm=LlmStatus(want_llm, args.llm_api, args.llm_model or "",
+                              skipped="test-only scope violation"),
+                allow_deterministic_only=allow,
+                test_only=True,
+                non_test_files=non_test,
+            )
     hygiene = source_hygiene.check(work, ident.changed, test_globs=test_globs)
     build_timeout = args.build_timeout if args.build_timeout is not None else args.test_timeout
     runner = select_runner(args.runner, ident.changed, args.test_cmd, work=work,
@@ -491,10 +510,16 @@ def pipeline(args, root: Path) -> Evidence:
         test_cmd = args.test_cmd or default_test_cmd(work, ident.changed, args.python, test_globs=test_globs)
 
     if test_cmd:
-        red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout,
-                              runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
-                              build_timeout=build_timeout, junit_dir=args.junit_dir,
-                              nunit_xml=args.nunit_xml, engine_dir=args.engine_dir)
+        if test_only:
+            red = red_first.check_test_only(work, ident.base, ident.changed, test_cmd, args.test_timeout,
+                                            runner=runner, build_cmd=args.build_cmd,
+                                            build_timeout=build_timeout, junit_dir=args.junit_dir,
+                                            nunit_xml=args.nunit_xml, engine_dir=args.engine_dir)
+        else:
+            red = red_first.check(work, ident.base, ident.changed, test_cmd, args.test_timeout,
+                                  runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
+                                  build_timeout=build_timeout, junit_dir=args.junit_dir,
+                                  nunit_xml=args.nunit_xml, engine_dir=args.engine_dir)
         red_first.restore(work)
     elif runner in ("generic", "junit", "tap", "ctest", "unreal"):
         red = RedFirstResult(False, False, False, f"{runner} runner needs --test-cmd")
@@ -547,7 +572,9 @@ def pipeline(args, root: Path) -> Evidence:
     found = ()
     gate_ok = args.no_gate or gate_res.passed
     candidate_ok = gate_ok and red.applicable and red_first_ok
-    if want_llm and not candidate_ok:
+    if test_only:
+        llm_status = LlmStatus(want_llm, args.llm_api, args.llm_model or "", skipped="test-only mode")
+    elif want_llm and not candidate_ok:
         llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", skipped="candidate checks failed")
     elif want_llm:
         # Only changed production files: test edits between retries must not change the proposal prompt.
@@ -569,7 +596,7 @@ def pipeline(args, root: Path) -> Evidence:
                                         mutant_workers=args.mutant_workers)
         except llm.LlmError as exc:
             llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code, detail=exc.detail)
-    return Evidence(ident, sc, gate_res, red, found, llm_status, allow, hygiene=hygiene)
+    return Evidence(ident, sc, gate_res, red, found, llm_status, allow, hygiene=hygiene, test_only=test_only)
 
 
 def _positive_int(value: str) -> int:

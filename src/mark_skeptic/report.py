@@ -24,7 +24,10 @@ def render(report: Report) -> str:
              f"VERDICT: {report.label}",
              f"Base: {ident.base or NO_SHA}",
              f"Head: {ident.head or NO_SHA}",
-             f"Tree: {ident.tree or NO_SHA}", "", "## Findings"]
+             f"Tree: {ident.tree or NO_SHA}"]
+    if ev.test_only:
+        lines.append("Mode: test-only")
+    lines += ["", "## Findings"]
     lines += [f"- {one_line(r)}" for r in report.reasons] or ["- all deterministic checks passed"]
     if report.notes:
         lines += ["", "## Notes"] + [f"- {one_line(n)}" for n in report.notes]
@@ -37,6 +40,16 @@ def render(report: Report) -> str:
     red = ev.red
     if red is None:
         lines.append("Red-first: not run")
+    elif ev.test_only:
+        if not red.applicable:
+            lines.append(
+                f"Red-first (test-only): not applicable; head run {'passed' if red.green else 'did not pass'}"
+            )
+        else:
+            lines.append(
+                f"Red-first (test-only): base outcome {red.reverted_outcome or 'none'}; "
+                f"head run {'passed' if red.green else 'did not pass'} ({red.cases} case(s))"
+            )
     elif not red.applicable:
         lines.append(f"Red-first: not applicable; restored run {'passed' if red.green else 'did not pass'}")
     else:
@@ -50,6 +63,8 @@ def render(report: Report) -> str:
     llm = ev.llm
     if llm.requested and sc.stray and red is None and gate is None:
         lines.append("LLM: skipped (scope violation)")
+    elif ev.test_only and llm.skipped:
+        lines.append(f"LLM: skipped ({one_line(llm.skipped)})")
     elif not llm.requested:
         lines.append("LLM: not used")
     elif llm.skipped:
