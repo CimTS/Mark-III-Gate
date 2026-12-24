@@ -75,6 +75,7 @@ def _expand_shell_vars(raw: str, env: Mapping[str, str]) -> str:
 
 
 _LEGACY_RESULT_FLAGS = ("-testresults", "--test-results")
+_CLI_DEFAULT_OUTPUT = "test-results.xml"
 _CLI_OUTPUT_FLAGS = ("-o", "--output")
 _UNITY_CLI_NAMES = frozenset({"unity", "unity.exe"})
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -171,6 +172,10 @@ def extract_test_results_path(test_cmd: str, work: Path, env: Mapping[str, str] 
                 continue
         i += 1
     raw_path = legacy_path if legacy_path else cli_path
+    return _resolve_result_path(raw_path, work, lookup)
+
+
+def _resolve_result_path(raw_path: str | None, work: Path, lookup: Mapping[str, str]) -> Path | None:
     if not raw_path:
         return None
     expanded = _expand_shell_vars(raw_path.strip(), lookup).strip()
@@ -178,6 +183,84 @@ def extract_test_results_path(test_cmd: str, work: Path, env: Mapping[str, str] 
         return None
     cand = Path(expanded)
     return (cand if cand.is_absolute() else work / cand).resolve()
+
+
+def _split_shell_segments(args: Sequence[str]) -> list[list[str]]:
+    segments: list[list[str]] = []
+    segment: list[str] = []
+    for tok in [*args, ";"]:
+        if tok in _SHELL_SEPARATORS:
+            if segment:
+                segments.append(segment)
+            segment = []
+        else:
+            segment.append(tok)
+    return segments
+
+
+def _segment_result_path(segment: Sequence[str]) -> str | None:
+    """Result path of one simple command: legacy -testResults, else CLI -o for a `unity test` segment."""
+    cli_flags = _CLI_OUTPUT_FLAGS if _segment_is_unity_cli_test(segment) else ()
+    legacy_path: str | None = None
+    cli_path: str | None = None
+    i = 0
+    while i < len(segment):
+        matched, value, nxt = _flag_value(list(segment), i, _LEGACY_RESULT_FLAGS, reject_option_value=False)
+        if matched:
+            if value is not None:
+                legacy_path = value
+            i = nxt
+            continue
+        if cli_flags:
+            matched, value, nxt = _flag_value(list(segment), i, cli_flags, reject_option_value=True)
+            if matched:
+                if value is not None:
+                    cli_path = value
+                i = nxt
+                continue
+        i += 1
+    if legacy_path:
+        return legacy_path
+    if cli_path:
+        return cli_path
+    if cli_flags:
+        return _CLI_DEFAULT_OUTPUT
+    return None
+
+
+def extract_test_results_paths(test_cmd: str, work: Path, env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
+    """Every NUnit XML result path written by a shell line that runs two or more Unity test commands.
+
+    Returns () unless at least two simple commands in the line are Unity test invocations that each
+    name (or default to) a result path, and those paths are distinct. Callers then keep the
+    single-path behaviour of extract_test_results_path.
+    """
+    if not test_cmd or not test_cmd.strip():
+        return ()
+    try:
+        args = shlex.split(test_cmd)
+    except ValueError:
+        return ()
+    lookup = os.environ if env is None else env
+    segments = _split_shell_segments(args)
+    unity_segments = [
+        seg for seg in segments
+        if _segment_is_unity_cli_test(seg) or any(
+            tok.lower() in ("-runtests",) for tok in seg
+        )
+    ]
+    if len(unity_segments) < 2:
+        return ()
+    paths: list[Path] = []
+    for seg in unity_segments:
+        resolved = _resolve_result_path(_segment_result_path(seg), work, lookup)
+        if resolved is None:
+            return ()
+        if resolved not in paths:
+            paths.append(resolved)
+    if len(paths) < 2:
+        return ()
+    return tuple(paths)
 
 
 def _is_under_any(path: Path, roots: Sequence[Path]) -> bool:
@@ -286,6 +369,7 @@ def classify_nunit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
         return invalid
 
     seen_keys: set[str] = set()
+    doc_keys: list[set[str]] = []
     passed = assertion_failures = runtime_errors = prod_errors = 0
 
     for _, data in xml_docs:
@@ -323,14 +407,25 @@ def classify_nunit_xml(rc: int, out: str, xml_docs: Sequence[tuple[str, bytes]],
                         return invalid
 
         doc_passed = doc_failed = 0
+        current_doc_keys: set[str] = set()
+        doc_keys.append(current_doc_keys)
         for tc in root.iter("test-case"):
             fullname = (tc.attrib.get("fullname") or "").strip()
             classname = (tc.attrib.get("classname") or "").strip()
             name = (tc.attrib.get("name") or "").strip()
             key = fullname or (f"{classname}.{name}" if classname and name else name)
-            if not key or key in seen_keys:
+            if not key:
                 return invalid
+            if key in seen_keys:
+                if key in current_doc_keys:
+                    return invalid
+                # Same test name reported by another suite run (e.g. EditMode and PlayMode
+                # both list an EditMode fixture): keep it as a distinct case.
+                key = f"{key} [{len(doc_keys)}]"
+                if key in seen_keys:
+                    return invalid
             seen_keys.add(key)
+            current_doc_keys.add(key.split(" [")[0] if key.endswith("]") else key)
 
             tc_result = (tc.attrib.get("result") or "").strip()
             tc_label = (tc.attrib.get("label") or "").strip()
@@ -410,6 +505,14 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
         safe_clean_roots.append(Path(tmpdir_env).resolve())
 
     explicit_target = _resolve_explicit_target(work_resolved, test_cmd, merged, nunit_xml)
+    multi_targets: tuple[Path, ...] = ()
+    if not (nunit_xml or "").strip() and not merged.get("MARK_SKEPTIC_NUNIT_XML", "").strip():
+        multi_targets = extract_test_results_paths(test_cmd, work_resolved, merged)
+    if len(multi_targets) >= 2:
+        return _observe_multi(
+            work, test_cmd, timeout, merged, multi_targets, work_resolved, safe_clean_roots,
+            changed=changed, build_cmd=None,
+        )
     pre_stat: tuple[int, int] | None = None
     pre_snap: dict[Path, tuple[int, int]] = {}
     search_roots: tuple[Path, ...] = ()
@@ -486,5 +589,77 @@ def observe(work: Path, test_cmd: str, timeout: float, env=None, *, changed=(),
             xml_docs.append((xml_path.name, data))
 
     if not xml_docs:
+        return CaseRun(proc.rc, proc.out, "incomplete")
+    return classify_nunit_xml(proc.rc, proc.out, xml_docs, changed=changed, timed_out=proc.timed_out)
+
+
+def _read_fresh_xml(target: Path, floor_ns: int, safe_clean_roots: Sequence[Path]) -> bytes | None:
+    if target.is_symlink() or not target.is_file():
+        return None
+    try:
+        st = target.stat()
+        if st.st_mtime_ns < floor_ns:
+            return None
+        with target.open("rb") as fh:
+            data = fh.read(_LIMIT + 1)
+    except OSError:
+        return None
+    if len(data) > _LIMIT:
+        return None
+    return data
+
+
+def _observe_multi(work: Path, test_cmd: str, timeout: float, merged: dict[str, str],
+                   targets: tuple[Path, ...], work_resolved: Path, safe_clean_roots: list[Path], *,
+                   changed=(), build_cmd: str | None = None) -> CaseRun:
+    """Run a shell line with several Unity test commands and classify every result file together.
+
+    Each named result file is removed before the run (when it sits under the work tree or temp
+    dirs) so a stale report cannot stand in for a suite that did not run. Every fresh report that
+    exists afterwards is classified. A suite skipped by `&&` after an earlier failure leaves no
+    report, which is fine when the reports that exist show the failure; a non-zero exit with no
+    failing case in any report, or a zero exit with a missing report, stays incomplete.
+    """
+    pre_stats: dict[Path, tuple[int, int]] = {}
+    for target in targets:
+        if not target.is_symlink() and target.is_file() and _is_under_any(target, safe_clean_roots):
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if target.is_file():
+            try:
+                st = target.stat()
+                pre_stats[target] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+    floor_ns = min(_safe_floor_ns(t.parent, work_resolved) for t in targets)
+
+    shell = shutil.which("bash") or "sh"
+    proc = run([shell, "-c", test_cmd], cwd=work, timeout=timeout, env=merged)
+    if proc.timed_out or _CS_COMPILE_ERROR_RE.search(proc.out):
+        return CaseRun(proc.rc, proc.out, "incomplete")
+    if proc.rc < 0 or proc.rc in (124, 126, 127) or proc.rc > 125:
+        return CaseRun(proc.rc, proc.out, "incomplete")
+
+    xml_docs: list[tuple[str, bytes]] = []
+    missing = 0
+    for target in targets:
+        data = _read_fresh_xml(target, floor_ns, safe_clean_roots)
+        if data is None:
+            missing += 1
+            continue
+        try:
+            st = target.stat()
+        except OSError:
+            missing += 1
+            continue
+        if pre_stats.get(target) == (st.st_mtime_ns, st.st_size):
+            missing += 1
+            continue
+        xml_docs.append((target.name, data))
+    if not xml_docs:
+        return CaseRun(proc.rc, proc.out, "incomplete")
+    if proc.rc == 0 and missing:
         return CaseRun(proc.rc, proc.out, "incomplete")
     return classify_nunit_xml(proc.rc, proc.out, xml_docs, changed=changed, timed_out=proc.timed_out)
