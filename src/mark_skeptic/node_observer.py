@@ -196,6 +196,15 @@ def classify_tap(rc: int, text: str) -> CaseRun:
 
 
 def split_node_cmd(test_cmd: str) -> list[str] | None:
+    """argv for one shell-free node invocation, or None when it is not node or uses shell syntax.
+
+    The argv is executed without a shell, so an unquoted shell operator would be passed to node
+    as a literal argument (and a file named after it could even run as a test). Such commands
+    are rejected here instead.
+    """
+    chain = split_shell_chain(test_cmd)
+    if chain is None or len(chain) != 1:
+        return None
     try:
         args = shlex.split(test_cmd)
     except ValueError:
@@ -203,6 +212,56 @@ def split_node_cmd(test_cmd: str) -> list[str] | None:
     if not args or Path(args[0]).name not in ("node", "nodejs"):
         return None
     return args
+
+
+# Characters that separate commands or pipe when unquoted: ';' '&' '|' and newlines.
+_SHELL_SEPARATOR_CHARS = frozenset(";&|\n")
+
+
+def split_shell_chain(cmd: str) -> list[str] | None:
+    """Segments of a command joined only by unquoted '&&', or None for any other list or pipe.
+
+    Quoting and backslash escapes are honoured, so an operator inside quotes (for example a
+    --test-name-pattern regex) is an ordinary argument. Redirections, parentheses, expansions
+    and globs are left alone: without a shell they are ordinary argument characters.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            buf.append(ch)
+        elif ch == "\\" and i + 1 < n:
+            buf.append(cmd[i:i + 2])
+            i += 1
+        elif quote == '"':
+            if ch == '"':
+                quote = ""
+            buf.append(ch)
+        elif ch in "'\"":
+            quote = ch
+            buf.append(ch)
+        elif cmd.startswith("&&", i):
+            segments.append("".join(buf))
+            buf = []
+            i += 1
+        elif ch in _SHELL_SEPARATOR_CHARS:
+            return None
+        else:
+            buf.append(ch)
+        i += 1
+    if quote:
+        return None
+    segments.append("".join(buf))
+    segments = [seg.strip() for seg in segments]
+    if not all(segments):
+        return None
+    return segments
 
 
 def with_tap(args: list[str]) -> list[str]:

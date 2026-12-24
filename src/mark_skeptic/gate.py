@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -168,6 +169,51 @@ def _structured_result(res: CaseRun, timeout: float, baseline_count: int | None,
     return GateResult(True, True, 0, n, f"gate passed ({n} passed{sub_note})")
 
 
+def _shell_chain(cmd: str) -> list[str] | None:
+    from mark_skeptic import node_observer
+    return node_observer.split_shell_chain(cmd)
+
+
+def _starts_with(cmd: str, names: tuple[str, ...]) -> bool:
+    try:
+        args = shlex.split(cmd)
+    except ValueError:
+        return False
+    return bool(args) and Path(args[0]).name in names
+
+
+def _unsupported_shell(detail: str = "gate command uses shell operators other than '&&'") -> GateResult:
+    return GateResult(True, False, 0, None, detail)
+
+
+def _run_trailing(work: Path, segments: list[str], deadline: float, env: dict[str, str],
+                  result: GateResult) -> GateResult:
+    """Run the checks chained with '&&' after a structured test run; every one must exit 0."""
+    shell = shutil.which("bash") or "sh"
+    for seg in segments:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return GateResult(True, False, 0, None, "gate timed out before a chained check ran")
+        p = run([shell, "-c", seg], cwd=work, timeout=remaining, env=env)
+        if p.timed_out:
+            return GateResult(True, False, 0, None, "gate timed out during a chained check")
+        if not p.ok:
+            base = f"gate failed (rc={p.rc}): a check chained after the tests with '&&' failed"
+            hint = _gate_failure_summary(p.out)
+            return GateResult(True, False, 0, None, f"{base}; failed: {hint}" if hint else base)
+    return result
+
+
+def _structured_gate(work: Path, first: str, rest: list[str], timeout: float, baseline_count: int | None,
+                     env: dict[str, str], observe_first) -> GateResult:
+    deadline = time.monotonic() + timeout
+    res, count = observe_first(first)
+    result = _structured_result(res, timeout, baseline_count, count=count)
+    if not result.passed or not rest:
+        return result
+    return _run_trailing(work, rest, deadline, env, result)
+
+
 def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
              baseline_count: int | None = None, runner: str = "pytest",
              build_cmd: str | None = None, build_timeout: float | None = None,
@@ -227,21 +273,43 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
 
         if runner == "node":
             from mark_skeptic import node_observer
-            if node_observer.split_node_cmd(gate_cmd) is not None:
-                res = node_observer.observe(work, gate_cmd, timeout, env=base_env)
-                parsed = node_observer.parse_tap(res.out) if res.ok else None
-                node_count = parsed[1]["pass"] if parsed is not None else len(res.cases)
-                return _structured_result(res, timeout, baseline_count, count=node_count)
+            chain = _shell_chain(gate_cmd)
+            if chain is None:
+                # '||', ';', '|' or '&' would be literal node arguments without a shell, and a
+                # shell could let a later command mask failing tests ('|| true', '; true').
+                if _starts_with(gate_cmd, ("node", "nodejs")):
+                    return _unsupported_shell()
+            else:
+                first, rest = chain[0], chain[1:]
+                if node_observer.split_node_cmd(first) is not None:
+                    def observe_node(cmd: str):
+                        res = node_observer.observe(work, cmd, timeout, env=base_env)
+                        parsed = node_observer.parse_tap(res.out) if res.ok else None
+                        return res, parsed[1]["pass"] if parsed is not None else len(res.cases)
+                    return _structured_gate(work, first, rest, timeout, baseline_count, base_env, observe_node)
+                if rest:
+                    return _unsupported_shell("gate command chains '&&' before the node test command")
 
         if runner == "pytest":
             from mark_skeptic import evidence
             split = evidence.split_pytest_cmd(gate_cmd)
+            chain = _shell_chain(gate_cmd)
+            first = chain[0] if chain else gate_cmd
+            if chain is not None and len(chain) > 1:
+                split = evidence.split_pytest_cmd(first)
             # The pytest observer cannot collect results from pytest-xdist workers, so
             # xdist gates use the shell path and its "N passed" summary instead.
             if split is not None and not _has_pytest_xdist_flags(split[1]):
-                res = evidence.observe(work, gate_cmd, timeout, env=base_env,
-                                       allow_skipped=True, allow_deselected=True)
-                return _structured_result(res, timeout, baseline_count)
+                if chain is None:
+                    return _unsupported_shell()
+                rest = chain[1:]
+
+                def observe_pytest(cmd: str):
+                    return evidence.observe(work, cmd, timeout, env=base_env,
+                                            allow_skipped=True, allow_deselected=True), None
+                return _structured_gate(work, first, rest, timeout, baseline_count, base_env, observe_pytest)
+            if chain is None and split is not None:
+                return _unsupported_shell()
 
         shell = shutil.which("bash") or "sh"
         p = run([shell, "-c", gate_cmd], cwd=work, timeout=timeout, env=base_env)
