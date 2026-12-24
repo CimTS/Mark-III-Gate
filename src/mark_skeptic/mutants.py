@@ -14,9 +14,9 @@ import shutil
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
-from threading import Lock
 
 from mark_skeptic.models import MAX_MUTANTS, MutantResult, MutantSpec
 from mark_skeptic.proc import git
@@ -31,6 +31,12 @@ from mark_skeptic.scope import is_lockfile, is_test_file
 
 MAX_WORKERS = 4
 MAX_WORKERS_LIMIT = 16
+SERIAL_RUNNERS = frozenset({"unity", "unreal"})
+
+
+def default_mutant_workers(runner: str) -> int:
+    """Heavy shared-state engine runners default to serial execution; others run in parallel."""
+    return 1 if runner in SERIAL_RUNNERS else MAX_WORKERS
 MAX_SNIPPET = 4000
 _COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".godot", "Library", "Temp", "Logs")
 NODE_CHECKED = (".js", ".mjs", ".cjs")
@@ -523,10 +529,26 @@ def _clean_slot(path: Path, linked: tuple[str, ...]) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str, original,
-             timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
-             build_timeout: float | None = None, junit_dir: str | None = None,
-             nunit_xml: str | None = None, engine_dir: str | None = None) -> MutantResult:
+@dataclass(frozen=True)
+class _PendingKill:
+    spec: MutantSpec
+    cases: frozenset[str]
+
+
+def _resolve_kill(pending: _PendingKill, original) -> MutantResult:
+    res = original()
+    baseline, detail = res if isinstance(res, tuple) else (res, "")
+    if not baseline:
+        return MutantResult(pending.spec, "error", detail or "unmodified control run did not pass")
+    if pending.cases != baseline:
+        return MutantResult(pending.spec, "error", "mutant lacks a matching clean test collection")
+    return MutantResult(pending.spec, "killed")
+
+
+def _run_slot(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str,
+              timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
+              build_timeout: float | None = None, junit_dir: str | None = None,
+              nunit_xml: str | None = None, engine_dir: str | None = None) -> MutantResult | _PendingKill:
     copy = scratch / f"slot-{slot}"
     slot_tmp = scratch / f"slot-{slot}-tmp"
     linked = linked_node_modules(work)
@@ -557,17 +579,22 @@ def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: s
         # (setup/teardown/collection/import/build errors, timeouts, rc != 1) stays "incomplete".
         if proc.outcome not in ("assertion", "production", "callfail"):
             return MutantResult(spec, "error", f"no completed behavioral failure (rc={proc.rc})")
-        baseline = original()
-        if not baseline:
-            return MutantResult(spec, "error", "unmodified control run did not pass")
-        if proc.cases != baseline:
-            return MutantResult(spec, "error", "mutant lacks a matching clean test collection")
-        return MutantResult(spec, "killed")
+        return _PendingKill(spec, proc.cases)
     except (OSError, UnicodeDecodeError) as exc:
         return MutantResult(spec, "error", f"{type(exc).__name__}")
     finally:
         _clean_slot(copy, linked)
         shutil.rmtree(slot_tmp, ignore_errors=True)
+
+
+def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str, original,
+             timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
+             build_timeout: float | None = None, junit_dir: str | None = None,
+             nunit_xml: str | None = None, engine_dir: str | None = None) -> MutantResult:
+    outcome = _run_slot(slot, spec, work, scratch, test_cmd, timeout, runner,
+                        build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                        nunit_xml=nunit_xml, engine_dir=engine_dir)
+    return _resolve_kill(outcome, original) if isinstance(outcome, _PendingKill) else outcome
 
 
 def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: str, *,
@@ -576,7 +603,7 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
                 build_cmd: str | None = None, build_timeout: float | None = None,
                 junit_dir: str | None = None, nunit_xml: str | None = None,
                 engine_dir: str | None = None,
-                mutant_workers: int = MAX_WORKERS) -> tuple[MutantResult, ...]:
+                mutant_workers: int | None = None) -> tuple[MutantResult, ...]:
     """Inadmissible and trivial specs are reported, not run; survivors/errors are rerun serially."""
     specs = list(specs)[: max(0, max_mutants)]
     multilang = runner != "pytest"
@@ -608,38 +635,59 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
     control = scratch / "unmodified"
     control_tmp = scratch / "unmodified-tmp"
     linked = linked_node_modules(work)
-    lock = Lock()
-    cases = None
+    cases: frozenset[str] | None = None
+    phase_failed = False
+    failure_detail = "unmodified control run did not pass"
 
-    def original():
-        # Pay for one pristine control only when a kill would be credited.
-        nonlocal cases
-        with lock:
-            if cases is None:
-                try:
-                    _clean_slot(control, linked)
-                    shutil.rmtree(control_tmp, ignore_errors=True)
-                    shutil.copytree(work, control, symlinks=True, ignore=_COPY_IGNORE)
-                    record_slot_node_modules(control, linked)
-                    control_tmp.mkdir()
-                    run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control_tmp)},
-                                    timeout=timeout, runner=runner, build_cmd=build_cmd,
-                                    build_timeout=build_timeout, junit_dir=junit_dir,
-                                    nunit_xml=nunit_xml, engine_dir=engine_dir)
-                    cases = run.cases if run.ok else frozenset()
-                finally:
-                    _clean_slot(control, linked)
-                    shutil.rmtree(control_tmp, ignore_errors=True)
-            return cases
+    def original() -> tuple[frozenset[str], str]:
+        # Pay for one pristine control only when a kill would be credited, and always run serially.
+        nonlocal cases, phase_failed, failure_detail
+        if cases:
+            return cases, ""
+        if phase_failed:
+            return frozenset(), failure_detail
+        try:
+            _clean_slot(control, linked)
+            shutil.rmtree(control_tmp, ignore_errors=True)
+            shutil.copytree(work, control, symlinks=True, ignore=_COPY_IGNORE)
+            record_slot_node_modules(control, linked)
+            control_tmp.mkdir()
+            run = run_tests(control, test_cmd, {**os.environ, "TMPDIR": str(control_tmp)},
+                            timeout=timeout, runner=runner, build_cmd=build_cmd,
+                            build_timeout=build_timeout, junit_dir=junit_dir,
+                            nunit_xml=nunit_xml, engine_dir=engine_dir)
+        except OSError as exc:
+            phase_failed = True
+            failure_detail = f"unmodified control run did not pass ({type(exc).__name__})"
+            return frozenset(), failure_detail
+        finally:
+            _clean_slot(control, linked)
+            shutil.rmtree(control_tmp, ignore_errors=True)
+        if run.ok and run.cases:
+            cases = run.cases
+            return cases, ""
+        phase_failed = True
+        if run.outcome == "pass" and not run.cases:
+            failure_detail = f"unmodified control run did not pass (rc={run.rc}, no cases recorded)"
+        else:
+            failure_detail = f"unmodified control run did not pass (rc={run.rc}, {run.outcome})"
+        return frozenset(), failure_detail
 
-    workers = max(1, min(MAX_WORKERS_LIMIT, int(mutant_workers)))
+    requested = default_mutant_workers(runner) if mutant_workers is None else int(mutant_workers)
+    workers = max(1, min(MAX_WORKERS_LIMIT, requested))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        first = list(pool.map(
-            lambda i: _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
-                               build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
-                               nunit_xml=nunit_xml, engine_dir=engine_dir),
+        raw_first = list(pool.map(
+            lambda i: _run_slot(i, specs[i], work, scratch, test_cmd, timeout, runner,
+                                build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                                nunit_xml=nunit_xml, engine_dir=engine_dir),
             runnable,
         ))
+    first = [
+        _resolve_kill(item, original) if isinstance(item, _PendingKill) else item
+        for item in raw_first
+    ]
+    if not cases:
+        phase_failed = False
     for i, r in zip(runnable, first):
         results[i] = (
             _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
