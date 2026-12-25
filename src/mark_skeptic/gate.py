@@ -27,6 +27,9 @@ _PYTEST_FAIL_RE = re.compile(r"^FAILED\s+(\S+)")
 _GO_FAIL_RE = re.compile(r"^---\s+FAIL:\s+(\S+)")
 _RUST_FAIL_RE = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+FAILED\b")
 _TAP_FAIL_RE = re.compile(r"^not ok\s+\d+\s*(?:-\s*)?(.+)$")
+_SCENETREE_FAIL_RE = re.compile(
+    r"^FAIL\s+((?:res://)?[^\s:]+\.gd:[A-Za-z0-9_.\-/()\[\]]+)\s*$"
+)
 _MAX_FAILED_NAMES = 3
 
 
@@ -46,7 +49,7 @@ def _gate_failure_summary(out: str, limit: int = 180) -> str:
         if m:
             name = f"{m.group(1)}::{m.group(2)}"
         else:
-            for pat in (_PYTEST_FAIL_RE, _GO_FAIL_RE, _RUST_FAIL_RE, _TAP_FAIL_RE):
+            for pat in (_PYTEST_FAIL_RE, _GO_FAIL_RE, _RUST_FAIL_RE, _TAP_FAIL_RE, _SCENETREE_FAIL_RE):
                 pm = pat.match(line)
                 if pm:
                     name = " ".join(pm.group(1).split())
@@ -247,6 +250,16 @@ def run_gate(work: Path, gate_cmd: str, *, timeout: float = GATE_TIMEOUT,
 
         if runner == "godot":
             from mark_skeptic import godot_observer
+            chain = _shell_chain(gate_cmd)
+            if chain is None:
+                if _starts_with(gate_cmd, ("godot", "godot4", "gdtest.sh", "run_gd_tests.sh", "runtest.sh")):
+                    return _unsupported_shell()
+            else:
+                first, rest = chain[0], chain[1:]
+                if rest:
+                    def observe_godot(cmd: str):
+                        return godot_observer.observe(work, cmd, timeout, env=base_env, junit_dir=junit_dir), None
+                    return _structured_gate(work, first, rest, timeout, baseline_count, base_env, observe_godot)
             res = godot_observer.observe(work, gate_cmd, timeout, env=base_env, junit_dir=junit_dir)
             return _structured_result(res, timeout, baseline_count)
 
