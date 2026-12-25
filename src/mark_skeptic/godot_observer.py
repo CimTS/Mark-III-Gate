@@ -7,6 +7,8 @@ strips ANSI escape sequences, and strictly classifies test outcomes:
 - Priority 2: GdUnit4 CLI output with per-case sha256 IDs and Overall Summary
   cross-checking.
 - Priority 3: GUT CLI output with per-case sha256 IDs and summary cross-checking.
+- Priority 4: Lightweight SceneTree runner CLI output ('ok   <suite.gd>:<case>' /
+  'FAIL <suite.gd>:<case>' with '<total> tests, <failures> failures' summary).
 
 Script parse/load failures, infrastructure exit codes (2, 3, 103, 104, 105,
 124, 126, 127), skipped/pending tests, zero-test runs, duplicate case names,
@@ -93,6 +95,17 @@ _GUT_PASSING_RE = re.compile(r"^\s*Passing Tests\s*:?\s*(\d+)\s*$")
 _GUT_FAILING_RE = re.compile(r"^\s*Failing Tests\s*:?\s*(\d+)\s*$")
 _GUT_PENDING_RE = re.compile(r"^\s*(?:Pending|Risks/Pending|Risky/Pending)\s*:?\s*(\d+)\s*$")
 
+# Lightweight SceneTree runner patterns (e.g. tests/run_tests.gd)
+_SCENETREE_CASE_RE = re.compile(
+    r"^(?P<status>ok|FAIL)\s+(?P<suite>(?:res://)?[^\s:]+\.gd):(?P<name>[A-Za-z0-9_.\-/()\[\]]+)\s*$"
+)
+_SCENETREE_LOAD_FAIL_RE = re.compile(
+    r"^FAIL\s+(?:load\s+\S+|no\s+test_\s+methods\s+in\s+\S+|missing\s+test\s+file\b)"
+)
+_SCENETREE_SUMMARY_RE = re.compile(
+    r"^(?P<total>\d+)\s+tests?,\s+(?P<failures>\d+)\s+failures?\s*$"
+)
+
 
 def strip_ansi(text: str) -> str:
     """Remove ANSI CSI color/style escape sequences."""
@@ -138,6 +151,26 @@ def _xml_has_skipped(data: bytes) -> bool:
     return any(True for _ in root.iter("skipped"))
 
 
+def _xml_suite_outcomes(xml_docs: Sequence[tuple[str, bytes]]) -> tuple[set[str], set[str]]:
+    passed_suites: set[str] = set()
+    failed_suites: set[str] = set()
+    for _, data in xml_docs:
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError:
+            continue
+        for tc in root.iter("testcase"):
+            suite = (tc.attrib.get("classname") or "").strip()
+            if not suite:
+                continue
+            has_fail = any(child.tag in ("failure", "error") for child in tc)
+            if has_fail:
+                failed_suites.add(suite)
+            else:
+                passed_suites.add(suite)
+    return passed_suites, failed_suites
+
+
 def _normalize_godot_loc(loc: str) -> str:
     s = loc.strip().replace("\\", "/").removeprefix("res://")
     return scope.normalize(s)
@@ -154,6 +187,30 @@ def _matches_changed_prod(loc: str, changed: Iterable[str]) -> bool:
         if norm == c or norm.endswith("/" + c) or c.endswith("/" + norm):
             return True
     return False
+
+
+def _matches_any_suite(loc: str, suites: Iterable[str]) -> bool:
+    norm = _normalize_godot_loc(loc)
+    if not norm:
+        return False
+    for suite in suites:
+        s = _normalize_godot_loc(suite)
+        if not s:
+            continue
+        if norm == s or norm.endswith("/" + s) or s.endswith("/" + norm):
+            return True
+    return False
+
+
+def _is_passing_only_test_loc(
+    loc: str,
+    passed_suites: Iterable[str],
+    failed_suites: Iterable[str],
+) -> bool:
+    norm = _normalize_godot_loc(loc)
+    if not norm or not scope.is_godot_test_path(norm):
+        return False
+    return _matches_any_suite(loc, passed_suites) and not _matches_any_suite(loc, failed_suites)
 
 
 def _is_script_error_boundary(line: str) -> bool:
@@ -173,11 +230,20 @@ def _is_script_error_boundary(line: str) -> bool:
         or _GUT_PASSING_RE.match(line)
         or _GUT_FAILING_RE.match(line)
         or _GUT_PENDING_RE.match(line)
+        or _SCENETREE_CASE_RE.match(line)
+        or _SCENETREE_LOAD_FAIL_RE.match(line)
+        or _SCENETREE_SUMMARY_RE.match(line)
         or stripped in ("Totals", "Totals:")
     )
 
 
-def _analyze_script_errors(clean_out: str, changed: Iterable[str]) -> str:
+def _analyze_script_errors(
+    clean_out: str,
+    changed: Iterable[str],
+    *,
+    passed_suites: Iterable[str] = (),
+    failed_suites: Iterable[str] = (),
+) -> str:
     """Inspect runtime SCRIPT ERROR blocks on failed runs.
 
     Returns:
@@ -202,6 +268,8 @@ def _analyze_script_errors(clean_out: str, changed: Iterable[str]) -> str:
             if am:
                 loc = am.group(1).strip()
                 break
+        if _is_passing_only_test_loc(loc, passed_suites, failed_suites):
+            continue
         errors.append((msg, loc))
     if not errors:
         return ""
@@ -221,7 +289,7 @@ def _analyze_script_errors(clean_out: str, changed: Iterable[str]) -> str:
 
 def _parse_gdunit_cli(
     clean_out: str,
-) -> tuple[bool, set[str], int, int, int, int, int | None, int | None] | None:
+) -> tuple[bool, set[str], int, int, int, int, int | None, int | None, set[str], set[str]] | None:
     """Parse GdUnit4 CLI output.
 
     Returns None when output does not look like GdUnit4 at all;
@@ -231,6 +299,8 @@ def _parse_gdunit_cli(
     lines = clean_out.splitlines()
     current_suite = ""
     cases: set[str] = set()
+    passed_suites: set[str] = set()
+    failed_suites: set[str] = set()
     passed = failed = errored = skipped = 0
     saw_summary = False
     summary_valid = True
@@ -280,17 +350,23 @@ def _parse_gdunit_cli(
         cases.add(key)
         if status == "PASSED":
             passed += 1
+            passed_suites.add(suite)
         elif status == "FAILED":
             failed += 1
+            failed_suites.add(suite)
         elif status == "ERROR":
             errored += 1
+            failed_suites.add(suite)
         elif status == "SKIPPED":
             skipped += 1
 
     if not cases and not saw_summary:
         return None
     if duplicate or not cases:
-        return (False, cases, passed, failed, errored, skipped, summary_failed, summary_errors)
+        return (
+            False, cases, passed, failed, errored, skipped,
+            summary_failed, summary_errors, passed_suites, failed_suites,
+        )
     if saw_summary:
         if summary_total == 0 or (summary_total is not None and len(cases) != summary_total):
             summary_valid = False
@@ -310,10 +386,15 @@ def _parse_gdunit_cli(
             # GdUnit4 uses soft assertions, so Overall Summary counts total
             # failed assertions and runtime errors across all failing cases.
             summary_valid = False
-    return (summary_valid, cases, passed, failed, errored, skipped, summary_failed, summary_errors)
+    return (
+        summary_valid, cases, passed, failed, errored, skipped,
+        summary_failed, summary_errors, passed_suites, failed_suites,
+    )
 
 
-def _parse_gut_cli(clean_out: str) -> tuple[bool, set[str], int, int, int] | None:
+def _parse_gut_cli(
+    clean_out: str,
+) -> tuple[bool, set[str], int, int, int, set[str], set[str]] | None:
     """Parse GUT CLI output.
 
     Returns None when output does not look like GUT at all;
@@ -323,6 +404,8 @@ def _parse_gut_cli(clean_out: str) -> tuple[bool, set[str], int, int, int] | Non
     current_suite = "gut"
     pending_test: str | None = None
     cases: set[str] = set()
+    passed_suites: set[str] = set()
+    failed_suites: set[str] = set()
     passed = failed = pending = 0
     duplicate = False
     malformed = False
@@ -339,8 +422,10 @@ def _parse_gut_cli(clean_out: str) -> tuple[bool, set[str], int, int, int] | Non
         cases.add(key)
         if status == "PASSED":
             passed += 1
+            passed_suites.add(suite)
         elif status == "FAILED":
             failed += 1
+            failed_suites.add(suite)
         else:
             pending += 1
 
@@ -395,7 +480,7 @@ def _parse_gut_cli(clean_out: str) -> tuple[bool, set[str], int, int, int] | Non
     if not cases and not saw_summary and pending_test is None:
         return None
     if pending_test is not None or malformed or duplicate or not cases:
-        return (False, cases, passed, failed, pending)
+        return (False, cases, passed, failed, pending, passed_suites, failed_suites)
     valid = True
     if gut_tests is not None and (gut_tests == 0 or len(cases) != gut_tests):
         valid = False
@@ -405,14 +490,82 @@ def _parse_gut_cli(clean_out: str) -> tuple[bool, set[str], int, int, int] | Non
         valid = False
     if gut_pending is not None and gut_pending > 0:
         valid = False
-    return (valid, cases, passed, failed, pending)
+    return (valid, cases, passed, failed, pending, passed_suites, failed_suites)
+
+
+def _parse_scenetree_cli(
+    clean_out: str,
+) -> tuple[bool, set[str], int, int, set[str], set[str]] | None:
+    """Parse lightweight Godot SceneTree runner output.
+
+    Expects per-case lines ('ok   <suite.gd>:<case>' / 'FAIL <suite.gd>:<case>')
+    and a closing '<total> tests, <failures> failures' summary line.
+    Returns None when output does not look like a SceneTree runner at all.
+    """
+    cases: set[str] = set()
+    passed_suites: set[str] = set()
+    failed_suites: set[str] = set()
+    passed = failed = 0
+    duplicate = False
+    load_fail = False
+    summary_count = 0
+    summary_total: int | None = None
+    summary_failures: int | None = None
+
+    for raw_line in clean_out.splitlines():
+        line = raw_line.rstrip("\r")
+        if _SCENETREE_LOAD_FAIL_RE.match(line):
+            load_fail = True
+            continue
+        sm = _SCENETREE_SUMMARY_RE.match(line)
+        if sm:
+            summary_count += 1
+            summary_total = int(sm.group("total"))
+            summary_failures = int(sm.group("failures"))
+            continue
+        cm = _SCENETREE_CASE_RE.match(line)
+        if not cm:
+            continue
+        suite = cm.group("suite").strip()
+        name = cm.group("name").strip()
+        status = cm.group("status")
+        key = f"{suite}::{name}"
+        if key in cases:
+            duplicate = True
+        cases.add(key)
+        if status == "ok":
+            passed += 1
+            passed_suites.add(suite)
+        else:
+            failed += 1
+            failed_suites.add(suite)
+
+    if not cases and summary_count == 0 and not load_fail:
+        return None
+    if load_fail or duplicate or not cases or summary_count != 1:
+        return (False, cases, passed, failed, passed_suites, failed_suites)
+    valid = True
+    if summary_total is None or summary_total == 0 or len(cases) != summary_total:
+        valid = False
+    if summary_failures is None:
+        valid = False
+    elif failed == 0:
+        if summary_failures != 0:
+            valid = False
+    elif summary_failures < failed:
+        # Soft-assertion runners count each failed check() call, so total
+        # failures in the summary can exceed the number of failing test cases.
+        valid = False
+    return (valid, cases, passed, failed, passed_suites, failed_suites)
 
 
 def _finalize_parsed(rc: int, clean_out: str, cases: set[str], *,
                      passed: int, failed: int, errored: int, skipped: int,
                      changed: Iterable[str],
                      summary_failed: int | None = None,
-                     summary_errors: int | None = None) -> CaseRun:
+                     summary_errors: int | None = None,
+                     passed_suites: Iterable[str] = (),
+                     failed_suites: Iterable[str] = ()) -> CaseRun:
     invalid = CaseRun(rc, clean_out, "incomplete")
     if not cases or skipped > 0 or errored > 0:
         return invalid
@@ -424,7 +577,9 @@ def _finalize_parsed(rc: int, clean_out: str, cases: set[str], *,
     if rc in _FAIL_RCS:
         if failed == 0:
             return invalid
-        script_kind = _analyze_script_errors(clean_out, changed)
+        script_kind = _analyze_script_errors(
+            clean_out, changed, passed_suites=passed_suites, failed_suites=failed_suites,
+        )
         if script_kind == "incomplete":
             return invalid
         if script_kind in ("production", "callfail"):
@@ -437,7 +592,7 @@ def _finalize_parsed(rc: int, clean_out: str, cases: set[str], *,
 
 def classify_godot_output(rc: int, out: str, *, changed: Iterable[str] = (),
                           timed_out: bool = False, built: bool = False) -> CaseRun:
-    """Strictly classify Godot CLI output (GdUnit4 or GUT) into a CaseRun."""
+    """Strictly classify Godot CLI output (GdUnit4, GUT, or SceneTree) into a CaseRun."""
     clean_out = strip_ansi(out or "")
     invalid = CaseRun(rc, clean_out, "incomplete")
     if timed_out or len(clean_out) > _LIMIT:
@@ -454,7 +609,10 @@ def classify_godot_output(rc: int, out: str, *, changed: Iterable[str] = (),
 
     gd = _parse_gdunit_cli(clean_out)
     if gd is not None:
-        valid, cases, passed, failed, errored, skipped, summary_failed, summary_errors = gd
+        (
+            valid, cases, passed, failed, errored, skipped,
+            summary_failed, summary_errors, passed_suites, failed_suites,
+        ) = gd
         if not valid:
             return invalid
         return _finalize_parsed(
@@ -462,17 +620,31 @@ def classify_godot_output(rc: int, out: str, *, changed: Iterable[str] = (),
             passed=passed, failed=failed, errored=errored, skipped=skipped,
             changed=changed,
             summary_failed=summary_failed, summary_errors=summary_errors,
+            passed_suites=passed_suites, failed_suites=failed_suites,
         )
 
     gut = _parse_gut_cli(clean_out)
     if gut is not None:
-        valid, cases, passed, failed, skipped = gut
+        valid, cases, passed, failed, skipped, passed_suites, failed_suites = gut
         if not valid:
             return invalid
         return _finalize_parsed(
             rc, clean_out, cases,
             passed=passed, failed=failed, errored=0, skipped=skipped,
             changed=changed,
+            passed_suites=passed_suites, failed_suites=failed_suites,
+        )
+
+    st = _parse_scenetree_cli(clean_out)
+    if st is not None:
+        valid, cases, passed, failed, passed_suites, failed_suites = st
+        if not valid:
+            return invalid
+        return _finalize_parsed(
+            rc, clean_out, cases,
+            passed=passed, failed=failed, errored=0, skipped=0,
+            changed=changed,
+            passed_suites=passed_suites, failed_suites=failed_suites,
         )
 
     return invalid
@@ -497,7 +669,10 @@ def _classify_fresh_junit_xmls(rc: int, clean_out: str, xml_docs: Sequence[tuple
     hashed = frozenset(_hash_case(c) for c in res.cases)
     if res.ok:
         return CaseRun(0, clean_out, "pass", hashed)
-    script_kind = _analyze_script_errors(clean_out, changed)
+    passed_suites, failed_suites = _xml_suite_outcomes(xml_docs)
+    script_kind = _analyze_script_errors(
+        clean_out, changed, passed_suites=passed_suites, failed_suites=failed_suites,
+    )
     if script_kind == "incomplete":
         return invalid
     outcome = script_kind if script_kind in ("production", "callfail") else res.outcome
