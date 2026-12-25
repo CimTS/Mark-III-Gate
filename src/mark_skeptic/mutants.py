@@ -60,14 +60,25 @@ def production_files(changed, runner: str = "pytest", *,
     ))
 
 
+def is_delete_only_production(work: Path, changed, runner: str = "pytest", *,
+                              test_globs: tuple[str, ...] = ()) -> bool:
+    """True when at least one production file changed and every changed production file is deleted at HEAD."""
+    paths = production_files(changed, runner, test_globs=test_globs)
+    return bool(paths) and all(not os.path.lexists(work / p) for p in paths)
+
+
 def production_diff(work: Path, base: str, changed, runner: str = "pytest", *,
                     test_globs: tuple[str, ...] = ()) -> str | None:
-    """base..HEAD diff restricted to changed production files (literal, sorted pathspecs).
+    """base..HEAD diff restricted to surviving changed production files (literal, sorted pathspecs).
 
-    Test files and lockfiles never reach the mutant proposer, so adding or editing tests
-    between retries leaves the prompt bytes unchanged. '' when no production file changed; None if git fails.
+    Test files, lockfiles, and files deleted at HEAD never reach the mutant proposer, so adding or
+    editing tests between retries leaves the prompt bytes unchanged and deleted files are never mutated.
+    '' when no surviving production file changed; None if git fails.
     """
-    paths = production_files(changed, runner, test_globs=test_globs)
+    paths = tuple(
+        p for p in production_files(changed, runner, test_globs=test_globs)
+        if os.path.lexists(work / p)
+    )
     if not paths:
         return ""
     d = git(work, "diff", "--no-renames", "--no-ext-diff", base, "HEAD", "--",

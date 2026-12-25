@@ -90,6 +90,9 @@ def mutant_prompt(max_items: int = MAX_MUTANTS, *, include_cpp_guidance: bool = 
         "that file after the patch and lies on a line the patch added or changed, and a behaviour-changing 'new' "
         "snippet that breaks the changed logic directly (for example: invert a condition, swap an operator, replace a "
         "lookup/argument/return value with null/empty/wrong value, or revert a fixed call to the buggy call). "
+        "If a changed line repeats elsewhere in the file (for example repeated config keys, sections, table rows, "
+        "or switch cases), include enough adjacent unchanged surrounding lines in 'old' and repeat them verbatim "
+        "in 'new' so 'old' matches exactly once. "
         "Keep the file syntactically valid.\n"
         "The production code may be in any language (for example Python, JavaScript, TypeScript, GDScript, C#, CSS, "
         "Go or Rust); never propose mutants of test files or lockfiles.\n"
@@ -583,9 +586,11 @@ def propose_mutants(
     runner: str = "auto",
     test_globs: Sequence[str] = (),
     num_ctx: int | None = None,
+    retry_feedback: str = "",
     **kwargs,
 ) -> tuple[MutantSpec, ...]:
     cap = effective_max_mutants(diff, max_mutants=max_mutants, runner=runner, test_globs=test_globs)
+    feedback_block = f"RETRY FEEDBACK:\n{retry_feedback.strip()}\n\n" if retry_feedback.strip() else ""
     chunks = _split_diff_chunks(diff, MAX_DIFF_CHARS)
     if len(chunks) == 1:
         schema = mutant_schema(cap)
@@ -593,7 +598,7 @@ def propose_mutants(
             cap,
             include_cpp_guidance=_diff_has_cpp_prod(chunks[0], runner=runner, test_globs=test_globs),
         )
-        data = chat(prompt + chunks[0], schema, url, model, num_ctx=num_ctx, **kwargs)
+        data = chat(prompt + feedback_block + chunks[0], schema, url, model, num_ctx=num_ctx, **kwargs)
         items = data.get("mutants")
         if not isinstance(items, list):
             raise LlmError("mutant reply outside schema", "llm_invalid")
@@ -615,7 +620,7 @@ def propose_mutants(
             sub_cap,
             include_cpp_guidance=_diff_has_cpp_prod(chunk, runner=runner, test_globs=test_globs),
         )
-        data = chat(prompt + chunk, schema, url, model, num_ctx=num_ctx, **kwargs)
+        data = chat(prompt + feedback_block + chunk, schema, url, model, num_ctx=num_ctx, **kwargs)
         items = data.get("mutants")
         if not isinstance(items, list):
             raise LlmError("mutant reply outside schema", "llm_invalid")
