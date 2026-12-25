@@ -547,7 +547,7 @@ def pipeline(args, root: Path) -> Evidence:
             )
         if test_only:
             red = red_first.check_test_only(work, ident.base, ident.changed, test_cmd, args.test_timeout,
-                                            runner=runner, build_cmd=args.build_cmd,
+                                            runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
                                             build_timeout=build_timeout, junit_dir=args.junit_dir,
                                             nunit_xml=args.nunit_xml, engine_dir=args.engine_dir)
         else:

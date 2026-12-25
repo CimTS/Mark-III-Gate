@@ -411,10 +411,11 @@ def _partition_changed(work: Path, base: str, changed) -> tuple[tuple[str, ...],
 
 
 def check_test_only(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_TIMEOUT, *,
-                    runner: str = "pytest", build_cmd: str | None = None,
+                    runner: str = "pytest", test_globs: tuple[str, ...] = (),
+                    build_cmd: str | None = None,
                     build_timeout: float | None = None, junit_dir: str | None = None,
                     nunit_xml: str | None = None, engine_dir: str | None = None) -> RedFirstResult:
-    '''Test-only base-vs-head check: restore modified/deleted base files while keeping added tests.'''
+    '''Test-only base-vs-head check: verify broken-test repairs against base, or falsify added assertions on a green base.'''
     base_paths, added_paths = _partition_changed(work, base, changed)
     try:
         if base_paths:
@@ -438,20 +439,51 @@ def check_test_only(work: Path, base: str, changed, test_cmd: str, timeout: floa
         f"targeted tests did not complete cleanly on the patched tree ({restored.detail})"
         if restored.detail else "targeted tests did not complete cleanly on the patched tree"
     )
-    if reverted is None:
-        return RedFirstResult(False, False, restored.ok,
-                              detail or "no modified or deleted test file to verify against base", "", n)
-    got = reverted.outcome
-    if reverted.ok:
-        return RedFirstResult(True, False, restored.ok,
-                              "targeted tests still pass on base (tautological)", got, n)
-    accepted = ("assertion", "production", "callfail") if (not added_paths and runner != "generic") else (
-        "assertion", "production"
-    )
-    if got not in accepted:
-        msg = _unverified_failure_detail(reverted, runner)
-        return RedFirstResult(True, False, restored.ok, msg, got, n)
-    if restored.ok and not reverted.cases.issubset(restored.cases):
+    # Path 1: broken-test repair (base failed, head fixes it).
+    if reverted is not None and not reverted.ok:
+        got = reverted.outcome
+        accepted = ("assertion", "production", "callfail") if (not added_paths and runner != "generic") else (
+            "assertion", "production"
+        )
+        if got not in accepted:
+            msg = _unverified_failure_detail(reverted, runner)
+            return RedFirstResult(True, False, restored.ok, msg, got, n)
+        if restored.ok and not reverted.cases.issubset(restored.cases):
+            return RedFirstResult(True, False, False,
+                                  "test cases present on base were dropped or renamed in the patch", got, n)
+        return RedFirstResult(True, True, restored.ok, detail, got, n)
+
+    # Path 2: additive test-only patch on a green base (or brand-new test file).
+    base_outcome = reverted.outcome if reverted is not None else "none"
+    if not restored.ok:
+        return RedFirstResult(True, False, False, detail, base_outcome, n)
+    if reverted is not None and not reverted.cases.issubset(restored.cases):
         return RedFirstResult(True, False, False,
-                              "test cases present on base were dropped or renamed in the patch", got, n)
-    return RedFirstResult(True, True, restored.ok, detail, got, n)
+                              "test cases present on base were dropped or renamed in the patch", base_outcome, n)
+
+    from mark_skeptic import test_only_mutants
+    candidates = test_only_mutants.extract_additive_mutants(
+        work, base, changed, test_globs=test_globs,
+    )
+    if not candidates:
+        return RedFirstResult(
+            True, False, restored.ok,
+            "targeted tests still pass on base and patch adds no falsifiable assertion (tautological)",
+            base_outcome, n,
+        )
+    for cand in candidates:
+        try:
+            if not test_only_mutants.apply_mutant(work, cand):
+                continue
+            mutated = run_tests(work, test_cmd, timeout=timeout, runner=runner,
+                                build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
+                                nunit_xml=nunit_xml, engine_dir=engine_dir)
+        finally:
+            restore(work)
+        if not mutated.ok and mutated.outcome in ("assertion", "production"):
+            return RedFirstResult(True, True, restored.ok, "", f"additive-{mutated.outcome}", n)
+    return RedFirstResult(
+        True, False, restored.ok,
+        "added assertion(s) did not fail when falsified (tautological or unexecuted)",
+        base_outcome, n,
+    )
