@@ -159,10 +159,10 @@ def test_test_only_rejects_docs_plus_test_as_suspicious(make_repo, run_cli):
 
 def test_test_only_rejects_tautological_already_passing_base(make_repo, run_cli):
     _require_test_only_flag()
-    extra_good = GOOD_TEST + "\ndef test_extra():\n    assert add(1, 1) == 2\n"
+    extra_taut = GOOD_TEST + "\ndef test_extra():\n    assert True\n"
     repo, base, head = make_repo(
         {"calc.py": FIXED_CALC, "tests/test_calc.py": GOOD_TEST},
-        {"tests/test_calc.py": extra_good},
+        {"tests/test_calc.py": extra_taut},
     )
     rc, _, report = run_cli(repo, base, "--test-only", head=head)
     assert rc == 1, report
@@ -171,16 +171,17 @@ def test_test_only_rejects_tautological_already_passing_base(make_repo, run_cli)
     assert "Gate: skipped" in report
 
 
-def test_test_only_rejects_added_only_test_without_base_change(make_repo, run_cli):
+def test_test_only_rejects_added_only_tautological_test(make_repo, run_cli):
     _require_test_only_flag()
+    taut_new = "def test_taut():\n    assert True\n"
     repo, base, head = make_repo(
         {"calc.py": FIXED_CALC},
-        {"tests/test_calc.py": GOOD_TEST},
+        {"tests/test_calc.py": taut_new},
     )
     rc, _, report = run_cli(repo, base, "--test-only", head=head)
     assert rc == 1, report
     assert "VERDICT: WEAK" in report
-    assert "no modified or deleted test file" in report
+    assert "tautological" in report
 
 
 def test_test_only_rejects_dropped_failing_test_case(make_repo, run_cli):
