@@ -52,6 +52,9 @@ class CaseRun(Proc):
 
 def _classify(proc, raw, changed, *, allow_skipped: bool = False, allow_deselected: bool = False):
     invalid = CaseRun(proc.rc, proc.out)
+    skipped_invalid = CaseRun(
+        proc.rc, proc.out, detail="skipped test(s) not allowed in targeted verification"
+    )
     if not raw or len(raw) > _LIMIT or proc.rc not in (0, 1):
         return invalid
     try:
@@ -86,8 +89,10 @@ def _classify(proc, raw, changed, *, allow_skipped: bool = False, allow_deselect
             ):
                 return invalid
             if steps[0][1] == "skipped":
-                if not allow_skipped or len(steps) != 2:
+                if len(steps) != 2:
                     return invalid
+                if not allow_skipped:
+                    return skipped_invalid
                 continue
             if steps[0][1] != "pass" or len(steps) < 3:
                 return invalid
@@ -102,7 +107,7 @@ def _classify(proc, raw, changed, *, allow_skipped: bool = False, allow_deselect
                         sub_passed += 1
                 elif outcome == "skipped":
                     if not allow_skipped:
-                        return invalid
+                        return skipped_invalid
                     if step_kind == "subtest":
                         sub_skipped += 1
                     else:

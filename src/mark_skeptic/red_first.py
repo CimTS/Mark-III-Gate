@@ -201,8 +201,8 @@ _PYTEST_ASSERT_LOC_RE = re.compile(r"^((?:<path>|\S+\.py)):(\d+):\s+AssertionErr
 _PYTEST_ASSERT_EXC_RE = re.compile(r"^E\s+(AssertionError(?::.*)?)$")
 
 
-def _assertion_callfail_hint(out: str, limit: int = 180) -> str:
-    """Extract a sanitized 1-line AssertionError cause from reverted pytest output, or ''."""
+def _assertion_callfail_hint(out: str, limit: int = 180, *, ignore_primary_err: bool = False) -> str:
+    """Extract a sanitized 1-line AssertionError cause from pytest output, or ''."""
     if not out:
         return ""
     clean = _HOST_PATH_RE.sub("<path>", _ANSI_RE.sub("", out))
@@ -213,7 +213,7 @@ def _assertion_callfail_hint(out: str, limit: int = 180) -> str:
         line = " ".join(raw.split())
         if not line:
             continue
-        if _PRIMARY_ERR_RE.search(line):
+        if not ignore_primary_err and _PRIMARY_ERR_RE.search(line):
             return ""
         if not exc:
             m = _PYTEST_ASSERT_EXC_RE.match(line)
@@ -338,10 +338,7 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
     finally:
         restore(work)
     n = len(restored.cases)
-    detail = "" if restored.ok else (
-        f"targeted tests did not complete cleanly on the patched tree ({restored.detail})"
-        if restored.detail else "targeted tests did not complete cleanly on the patched tree"
-    )
+    detail = _restored_failure_detail(restored, runner)
     if reverted is None:
         return RedFirstResult(False, False, restored.ok, detail or "no production file in the patch", "", n)
     got = reverted.outcome
@@ -354,6 +351,23 @@ def check(work: Path, base: str, changed, test_cmd: str, timeout: float = TEST_T
     if restored.ok and reverted.cases != restored.cases:
         return RedFirstResult(True, False, False, "test collection changed between revisions", got, n)
     return RedFirstResult(True, True, restored.ok, detail, got, n)
+
+
+def _restored_failure_detail(restored, runner: str) -> str:
+    """Actionable, sanitized 1-line explanation when targeted tests fail on the patched tree."""
+    if restored.ok:
+        return ""
+    base_msg = "targeted tests did not complete cleanly on the patched tree"
+    hint = restored.detail
+    if not hint:
+        if restored.outcome == "assertion":
+            hint = (
+                _assertion_callfail_hint(restored.out, ignore_primary_err=True)
+                or _reverted_error_hint(restored.out)
+            )
+        else:
+            hint = _reverted_error_hint(restored.out)
+    return f"{base_msg}; cause: {hint}" if hint else base_msg
 
 
 def _unverified_failure_detail(reverted, runner: str) -> str:
@@ -435,10 +449,7 @@ def check_test_only(work: Path, base: str, changed, test_cmd: str, timeout: floa
     finally:
         restore(work)
     n = len(restored.cases)
-    detail = "" if restored.ok else (
-        f"targeted tests did not complete cleanly on the patched tree ({restored.detail})"
-        if restored.detail else "targeted tests did not complete cleanly on the patched tree"
-    )
+    detail = _restored_failure_detail(restored, runner)
     # Path 1: broken-test repair (base failed, head fixes it).
     if reverted is not None and not reverted.ok:
         got = reverted.outcome
