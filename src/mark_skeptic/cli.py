@@ -31,7 +31,7 @@ from mark_skeptic import (
 from mark_skeptic.evidence import DEFAULT_PYTHON
 from mark_skeptic.models import EXIT_CODES, Evidence, GateResult, IdentityResult, LlmStatus, RedFirstResult, Report
 from mark_skeptic.report import report_name, write_report
-from mark_skeptic.verdict import decide
+from mark_skeptic.verdict import RAN, decide
 
 RUNNERS = ("auto", "pytest", "node", "java", "godot", "unity", "unreal", "ctest", "junit", "tap", "generic")
 NODE_TEST_SUFFIXES = (".test.mjs", ".test.js", ".test.cjs")
@@ -612,25 +612,50 @@ def pipeline(args, root: Path) -> Evidence:
     elif want_llm and not candidate_ok:
         llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", skipped="candidate checks failed")
     elif want_llm:
-        # Only changed production files: test edits between retries must not change the proposal prompt.
-        diff = mutants.production_diff(work, ident.base, ident.changed, runner, test_globs=test_globs)
-        try:
-            if diff is None:
-                raise llm.LlmError("cannot diff the candidate", "llm_config")
-            if not test_cmd:
-                raise llm.LlmError("no targeted tests to run mutants against", "llm_config")
-            specs = llm.propose_mutants(diff, args.llm_url, args.llm_model or "", api=args.llm_api,
-                                        timeout=args.llm_timeout, max_mutants=args.max_mutants,
-                                        runner=runner, test_globs=test_globs,
-                                        num_ctx=getattr(args, "llm_num_ctx", None))
-            found = mutants.run_mutants(specs, ident.changed, work, root / "mutants", test_cmd, ident.base,
-                                        max_mutants=args.max_mutants, timeout=args.test_timeout,
-                                        runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
-                                        build_timeout=build_timeout, junit_dir=args.junit_dir,
-                                        nunit_xml=args.nunit_xml, engine_dir=args.engine_dir,
-                                        mutant_workers=args.mutant_workers)
-        except llm.LlmError as exc:
-            llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code, detail=exc.detail)
+        # Only surviving changed production files: test edits must not change the prompt and deleted files are never mutated.
+        if mutants.is_delete_only_production(work, ident.changed, runner, test_globs=test_globs):
+            llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", skipped="delete-only production diff")
+        else:
+            diff = mutants.production_diff(work, ident.base, ident.changed, runner, test_globs=test_globs)
+            try:
+                if diff is None:
+                    raise llm.LlmError("cannot diff the candidate", "llm_config")
+                if not test_cmd:
+                    raise llm.LlmError("no targeted tests to run mutants against", "llm_config")
+
+                def _propose_and_run(feedback: str = ""):
+                    specs = llm.propose_mutants(diff, args.llm_url, args.llm_model or "", api=args.llm_api,
+                                                timeout=args.llm_timeout, max_mutants=args.max_mutants,
+                                                runner=runner, test_globs=test_globs,
+                                                num_ctx=getattr(args, "llm_num_ctx", None),
+                                                retry_feedback=feedback)
+                    return mutants.run_mutants(specs, ident.changed, work, root / "mutants", test_cmd, ident.base,
+                                               max_mutants=args.max_mutants, timeout=args.test_timeout,
+                                               runner=runner, test_globs=test_globs, build_cmd=args.build_cmd,
+                                               build_timeout=build_timeout, junit_dir=args.junit_dir,
+                                               nunit_xml=args.nunit_xml, engine_dir=args.engine_dir,
+                                               mutant_workers=args.mutant_workers)
+
+                found = _propose_and_run()
+                if found and not any(m.status in RAN for m in found):
+                    retry_reasons = [
+                        f"- {m.spec.path}: {m.detail}"
+                        for m in found
+                        if m.status == "invalid" and (
+                            "'old' text occurs multiple times" in m.detail
+                            or "'old' text occurs 0 times" in m.detail
+                        )
+                    ]
+                    if retry_reasons:
+                        feedback = (
+                            "Your previous mutant snippets could not be applied uniquely:\n"
+                            + "\n".join(retry_reasons[:8])
+                            + "\nInclude enough adjacent unchanged surrounding lines (such as a section header) "
+                            "in 'old' and repeat them verbatim in 'new' so 'old' matches exactly once."
+                        )
+                        found = _propose_and_run(feedback)
+            except llm.LlmError as exc:
+                llm_status = LlmStatus(True, args.llm_api, args.llm_model or "", exc.code, detail=exc.detail)
     return Evidence(ident, sc, gate_res, red, found, llm_status, allow, hygiene=hygiene, test_only=test_only)
 
 
