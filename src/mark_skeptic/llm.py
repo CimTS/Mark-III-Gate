@@ -103,7 +103,10 @@ def mutant_prompt(max_items: int = MAX_MUTANTS, *, include_cpp_guidance: bool = 
         "- guard sub-clauses when the immediately following check enforces the same condition with an identical "
         'return value, status or exception (e.g. sub.endswith("/") then any(not p for p in sub.split("/")));\n'
         "- mutations to dead or unreachable fallback branches;\n"
-        "- changes to default initializers that are unconditionally overwritten before first read.\n"
+        "- changes to default initializers that are unconditionally overwritten before first read;\n"
+        "- bijective transforms inside equality-only cache, invalidation, or hash keys (e.g. x -> x + 1 in a "
+        "serialized signature tuple; to test whether a key term matters, remove it or replace it with a constant "
+        "such as 0 or \"\"), or fallback tweaks whose values collapse to the same downstream bucket.\n"
         + cpp_block
         + "Answer with JSON only, matching this schema: " + json.dumps(schema) + "\n\nDIFF:\n"
     )
