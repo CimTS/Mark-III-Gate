@@ -234,6 +234,15 @@ def test_mutant_prompt_and_schema_exports_and_anti_equivalence_guidance():
     assert "default initializers" in prompt
 
 
+def test_mutant_prompt_excludes_bijective_cache_keys_and_collapsed_defaults():
+    prompt = llm.mutant_prompt(2)
+    assert "equality-only" in prompt
+    assert "cache" in prompt
+    assert "x + 1" in prompt
+    assert "replace it with a constant" in prompt
+    assert "collapse" in prompt
+
+
 def test_cli_forwards_max_mutants_and_scales_budget_end_to_end(make_repo, run_cli, fake_llm):
     fixed = (
         "def add(a, b):\n"
