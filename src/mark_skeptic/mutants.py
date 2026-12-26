@@ -559,7 +559,8 @@ def _resolve_kill(pending: _PendingKill, original) -> MutantResult:
 def _run_slot(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str,
               timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
               build_timeout: float | None = None, junit_dir: str | None = None,
-              nunit_xml: str | None = None, engine_dir: str | None = None) -> MutantResult | _PendingKill:
+              nunit_xml: str | None = None, engine_dir: str | None = None,
+              production_paths: tuple[str, ...] | None = None) -> MutantResult | _PendingKill:
     copy = scratch / f"slot-{slot}"
     slot_tmp = scratch / f"slot-{slot}-tmp"
     linked = linked_node_modules(work)
@@ -576,7 +577,8 @@ def _run_slot(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: 
         mutated = text.replace(spec.old, spec.new, 1)
         target.write_bytes(mutated.encode("utf-8"))
         proc = run_tests(copy, test_cmd, {**os.environ, "TMPDIR": str(slot_tmp)},
-                         changed=(spec.path,), timeout=timeout, runner=runner,
+                         changed=production_paths if production_paths is not None else (spec.path,),
+                         timeout=timeout, runner=runner,
                          build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
                          nunit_xml=nunit_xml, engine_dir=engine_dir)
         if proc.ok:
@@ -601,10 +603,12 @@ def _run_slot(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: 
 def _attempt(slot: int, spec: MutantSpec, work: Path, scratch: Path, test_cmd: str, original,
              timeout: float, runner: str = "pytest", *, build_cmd: str | None = None,
              build_timeout: float | None = None, junit_dir: str | None = None,
-             nunit_xml: str | None = None, engine_dir: str | None = None) -> MutantResult:
+             nunit_xml: str | None = None, engine_dir: str | None = None,
+             production_paths: tuple[str, ...] | None = None) -> MutantResult:
     outcome = _run_slot(slot, spec, work, scratch, test_cmd, timeout, runner,
                         build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
-                        nunit_xml=nunit_xml, engine_dir=engine_dir)
+                        nunit_xml=nunit_xml, engine_dir=engine_dir,
+                        production_paths=production_paths)
     return _resolve_kill(outcome, original) if isinstance(outcome, _PendingKill) else outcome
 
 
@@ -686,11 +690,13 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
 
     requested = default_mutant_workers(runner) if mutant_workers is None else int(mutant_workers)
     workers = max(1, min(MAX_WORKERS_LIMIT, requested))
+    production_paths = tuple(sorted(production))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         raw_first = list(pool.map(
             lambda i: _run_slot(i, specs[i], work, scratch, test_cmd, timeout, runner,
                                 build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
-                                nunit_xml=nunit_xml, engine_dir=engine_dir),
+                                nunit_xml=nunit_xml, engine_dir=engine_dir,
+                                production_paths=production_paths),
             runnable,
         ))
     first = [
@@ -703,7 +709,8 @@ def run_mutants(specs, changed, work: Path, scratch: Path, test_cmd: str, base: 
         results[i] = (
             _attempt(i, specs[i], work, scratch, test_cmd, original, timeout, runner,
                      build_cmd=build_cmd, build_timeout=build_timeout, junit_dir=junit_dir,
-                     nunit_xml=nunit_xml, engine_dir=engine_dir)
+                     nunit_xml=nunit_xml, engine_dir=engine_dir,
+                     production_paths=production_paths)
             if r.status in ("survived", "error") else r
         )
     return tuple(r for r in results if r is not None)
