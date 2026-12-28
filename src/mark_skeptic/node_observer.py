@@ -103,11 +103,15 @@ def parse_tap(text: str):
         while j < len(lines) and not lines[j].strip():
             j += 1
         if j < len(lines) and lines[j].strip() == "---":
-            if len(lines[j]) - len(lines[j].lstrip(" ")) <= point.indent:
+            yaml_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+            if yaml_indent <= point.indent:
                 return None
             j += 1
             key = None
-            while j < len(lines) and lines[j].strip() != "...":
+            while j < len(lines) and not (
+                lines[j].strip() == "..."
+                and len(lines[j]) - len(lines[j].lstrip(" ")) == yaml_indent
+            ):
                 f = _FIELD.match(lines[j])
                 if f and len(f["indent"]) > point.indent:
                     key = f["key"]
