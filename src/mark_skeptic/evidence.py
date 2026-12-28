@@ -64,7 +64,10 @@ def _classify(proc, raw, changed, *, allow_skipped: bool = False, allow_deselect
             or rc != proc.rc
             or not isinstance(problems, list)
             or not all(isinstance(p, str) for p in problems)
-            or any(not (allow_deselected and p == "deselected") for p in problems)
+            or not all(
+                (allow_deselected and p == "deselected") or (allow_skipped and p == "collection_skipped")
+                for p in problems
+            )
             or not rows
             or not isinstance(rows, dict)
         ):
