@@ -150,7 +150,7 @@ def main():
 
         def pytest_collectreport(self, report):
             if not report.passed:
-                problems.add("collection")
+                problems.add("collection_skipped" if report.skipped else "collection")
 
         def pytest_collection_finish(self, session):
             for item in session.items:
