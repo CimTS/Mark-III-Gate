@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -430,11 +431,7 @@ def node_syntax_error(path: str, text: str) -> bool:
             Path(tmp).unlink(missing_ok=True)
 
 
-def godot_syntax_error(path: str, text: str) -> bool:
-    """True only when 'godot --headless --check-only --script' positively reports a GDScript syntax error."""
-    godot = shutil.which("godot") or shutil.which("godot4")
-    if godot is None:
-        return False
+def _godot_check_script(godot: str, path: str, text: str) -> tuple[int, list[str], str] | None:
     try:
         with tempfile.TemporaryDirectory(prefix="mark-gd-check-") as td:
             td_path = Path(td)
@@ -454,15 +451,31 @@ def godot_syntax_error(path: str, text: str) -> bool:
                 stdin=subprocess.DEVNULL, env=env,
             )
     except (OSError, subprocess.TimeoutExpired, UnicodeEncodeError):
-        return False
-    if p.returncode == 0:
-        return False
+        return None
     combined = (p.stdout or "") + "\n" + (p.stderr or "")
-    parse_errors = re.findall(r"Parse Error:\s*(.+)", combined)
+    return p.returncode, re.findall(r"Parse Error:\s*(.+)", combined), combined
+
+
+def godot_syntax_error(path: str, text: str, *, baseline_text: str | None = None) -> bool:
+    """True only when 'godot --headless --check-only --script' positively reports a GDScript syntax error."""
+    godot = shutil.which("godot") or shutil.which("godot4")
+    if godot is None:
+        return False
+    checked = _godot_check_script(godot, path, text)
+    if checked is None or checked[0] == 0:
+        return False
+    _, parse_errors, combined = checked
     if parse_errors:
-        # Every Parse Error must be an unresolved project-context error; any real
-        # syntax or resolved-type member/method error rejects the mutant.
-        return not all(_GODOT_UNRESOLVED_CONTEXT_RE.search(err) for err in parse_errors)
+        # Ignore unresolved project-context errors and, when given, errors already present in the baseline.
+        real_errors = [err for err in parse_errors if not _GODOT_UNRESOLVED_CONTEXT_RE.search(err)]
+        if not real_errors:
+            return False
+        if baseline_text is not None:
+            base = _godot_check_script(godot, path, baseline_text)
+            if base is not None:
+                base_real = [err for err in base[1] if not _GODOT_UNRESOLVED_CONTEXT_RE.search(err)]
+                return bool(Counter(real_errors) - Counter(base_real))
+        return True
     return (
         "Failed to load script" in combined
         and "Parse error" in combined
@@ -529,7 +542,7 @@ def validate(spec: MutantSpec, production: frozenset[str], work: Path, touched, 
           and node_syntax_error(spec.path, text.replace(spec.old, spec.new, 1))):
         return "mutant is not valid JavaScript"
     elif (multilang and spec.path.endswith(".gd")
-          and godot_syntax_error(spec.path, text.replace(spec.old, spec.new, 1))):
+          and godot_syntax_error(spec.path, text.replace(spec.old, spec.new, 1), baseline_text=text)):
         return "mutant is not valid GDScript"
     return ""
 

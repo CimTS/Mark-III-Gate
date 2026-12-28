@@ -661,11 +661,55 @@ def test_godot_syntax_error_mocked_and_real(monkeypatch, tmp_path):
     gd_file = tmp_path / "scripts/calc.gd"
     gd_file.parent.mkdir(parents=True)
     gd_file.write_text("extends RefCounted\nfunc add(a: int, b: int) -> int:\n\treturn a + b\n")
-    monkeypatch.setattr(mutants, "godot_syntax_error", lambda _p, _t: True)
+    monkeypatch.setattr(mutants, "godot_syntax_error", lambda _p, _t, **_kw: True)
     spec = MutantSpec("m1", "scripts/calc.gd", "return a + b", "return a +")
     assert mutants.validate(
         spec, frozenset({"scripts/calc.gd"}), tmp_path, lambda _: frozenset({3}), multilang=True
     ) == "mutant is not valid GDScript"
+
+
+def test_godot_syntax_error_ignores_preexisting_baseline_preload_type_error(tmp_path):
+    if not (shutil.which("godot") or shutil.which("godot4")):
+        pytest.skip("requires godot binary")
+    original = (
+        "extends RefCounted\n"
+        'const HelperScript := preload("res://scripts/missing_helper.gd")\n'
+        "func run(flag: bool) -> int:\n"
+        "\tvar h: HelperScript = HelperScript.new()\n"
+        "\tif flag:\n"
+        "\t\treturn h.value()\n"
+        "\treturn 0\n"
+    )
+    valid_mutant = original.replace("if flag:", "if not flag:")
+    bad_mutant = original.replace("return 0", "return 1 +")
+    duplicate_const_type = original.replace("return 0", "var h2: HelperScript = null\n\treturn 0")
+
+    gd_file = tmp_path / "scripts/hud_sample.gd"
+    gd_file.parent.mkdir(parents=True)
+    gd_file.write_text(original, encoding="utf-8")
+
+    # Valid mutant with only pre-existing unresolved preload-constant type error is allowed.
+    assert mutants.validate(
+        MutantSpec("m1", "scripts/hud_sample.gd", "if flag:", "if not flag:"),
+        frozenset({"scripts/hud_sample.gd"}),
+        tmp_path,
+        lambda _: frozenset({5}),
+        multilang=True,
+    ) == ""
+    assert mutants.godot_syntax_error("scripts/hud_sample.gd", valid_mutant, baseline_text=original) is False
+
+    # Mutant introducing a genuine syntax error is still rejected.
+    assert mutants.godot_syntax_error("scripts/hud_sample.gd", bad_mutant, baseline_text=original) is True
+    assert mutants.validate(
+        MutantSpec("m2", "scripts/hud_sample.gd", "return 0", "return 1 +"),
+        frozenset({"scripts/hud_sample.gd"}),
+        tmp_path,
+        lambda _: frozenset({7}),
+        multilang=True,
+    ) == "mutant is not valid GDScript"
+
+    # Introducing an extra copy of the same error (count 2 vs baseline count 1) is still rejected.
+    assert mutants.godot_syntax_error("scripts/hud_sample.gd", duplicate_const_type, baseline_text=original) is True
 
 
 def test_mutant_copy_ignore_excludes_engine_caches(tmp_path):
